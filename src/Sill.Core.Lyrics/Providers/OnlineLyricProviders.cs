@@ -35,9 +35,12 @@ internal sealed class CatalogSearchContext
     public CatalogSearchContext(TrackMetadata originalTrack)
     {
         OriginalTrack = originalTrack ?? throw new ArgumentNullException(nameof(originalTrack));
-        foreach (string syn in TrackMatcher.ExpandBilingualTitleSynonyms(originalTrack.Title))
+        if (originalTrack.Artists.Count > 0)
         {
-            AddTitleAliasInternal(syn);
+            foreach (string syn in TrackMatcher.ExpandBilingualTitleSynonyms(originalTrack.Title))
+            {
+                AddTitleAliasInternal(syn);
+            }
         }
     }
 
@@ -57,6 +60,11 @@ internal sealed class CatalogSearchContext
     public long? AuthoritativeDurationMs => OriginalTrack.DurationMs is > 0
         ? OriginalTrack.DurationMs
         : InferredCatalogDurationMs;
+
+    public bool HasAnyEnrichment =>
+        AuthoritativeDurationMs is > 0 ||
+        GetTitleAliasesSnapshot().Count > 0 ||
+        GetArtistAliasesSnapshot().Count > 0;
 
     public Task NetEasePrimaryDoneTask => _netEasePrimaryDoneTcs.Task;
 
@@ -129,9 +137,12 @@ internal sealed class CatalogSearchContext
                 foreach (string alias in candidateTitleAliases)
                 {
                     AddTitleAliasInternal(alias);
-                    foreach (string syn in TrackMatcher.ExpandBilingualTitleSynonyms(alias))
+                    if (OriginalTrack.Artists.Count > 0)
                     {
-                        AddTitleAliasInternal(syn);
+                        foreach (string syn in TrackMatcher.ExpandBilingualTitleSynonyms(alias))
+                        {
+                            AddTitleAliasInternal(syn);
+                        }
                     }
                 }
             }
@@ -163,9 +174,12 @@ internal sealed class CatalogSearchContext
                 foreach (string alias in candidateTitleAliases)
                 {
                     AddTitleAliasInternal(alias);
-                    foreach (string syn in TrackMatcher.ExpandBilingualTitleSynonyms(alias))
+                    if (OriginalTrack.Artists.Count > 0)
                     {
-                        AddTitleAliasInternal(syn);
+                        foreach (string syn in TrackMatcher.ExpandBilingualTitleSynonyms(alias))
+                        {
+                            AddTitleAliasInternal(syn);
+                        }
                     }
                 }
             }
@@ -403,7 +417,7 @@ internal static class JsonNodeHelpers
         if (doc.Lines.Count <= 3)
         {
             bool sawStub = false;
-            bool sawContent = false;
+            bool sawRealLyric = false;
             foreach (LyricLine line in doc.Lines)
             {
                 string t = line.Text.Trim();
@@ -417,13 +431,19 @@ internal static class JsonNodeHelpers
                 {
                     sawStub = true;
                 }
-                else
+                else if (!TrackMatcher.IsCreditOnlyLine(t))
                 {
-                    sawContent = true;
+                    sawRealLyric = true;
                 }
             }
 
-            if (sawStub && !sawContent)
+            if (sawStub && !sawRealLyric)
+            {
+                return true;
+            }
+
+            // Reject 1-3 line credit-only YRC/QRC/LRC stubs ("作词: ...", "作曲: ...") so multi-format providers fall back to full LRC!
+            if (!sawRealLyric && doc.Sync != SyncLevel.Instrumental)
             {
                 return true;
             }
@@ -532,22 +552,39 @@ internal sealed class NetEaseProviderClient : ILyricProviderClient
 
             var primaryArtists = new List<string>();
             var allArtistTokens = new List<string>();
+            var matchedTargetArtistAliases = new List<string>();
             foreach (JsonNode? ar in JsonNodeHelpers.Items(JsonNodeHelpers.Field(song, "ar")))
             {
+                var singleArTokens = new List<string>(4);
                 if (JsonNodeHelpers.Str(JsonNodeHelpers.Field(ar, "name")) is { Length: > 0 } arName)
                 {
                     primaryArtists.Add(arName);
                     allArtistTokens.Add(arName);
+                    singleArTokens.Add(arName);
                 }
 
                 foreach (JsonNode? alias in JsonNodeHelpers.Items(JsonNodeHelpers.Field(ar, "alias")))
                 {
-                    if (JsonNodeHelpers.Str(alias) is { Length: > 0 } alStr) allArtistTokens.Add(alStr);
+                    if (JsonNodeHelpers.Str(alias) is { Length: > 0 } alStr)
+                    {
+                        allArtistTokens.Add(alStr);
+                        singleArTokens.Add(alStr);
+                    }
                 }
 
                 foreach (JsonNode? tns in JsonNodeHelpers.Items(JsonNodeHelpers.Field(ar, "tns")))
                 {
-                    if (JsonNodeHelpers.Str(tns) is { Length: > 0 } tnStr) allArtistTokens.Add(tnStr);
+                    if (JsonNodeHelpers.Str(tns) is { Length: > 0 } tnStr)
+                    {
+                        allArtistTokens.Add(tnStr);
+                        singleArTokens.Add(tnStr);
+                    }
+                }
+
+                // Isolate learned artist aliases strictly to the ar entry that matched target.Artists (never pollute solo artist A with duet co-artist B!).
+                if (TrackMatcher.DoesSingleArtistEntryMatchTarget(singleArTokens, track.Artists))
+                {
+                    matchedTargetArtistAliases.AddRange(singleArTokens);
                 }
             }
 
@@ -591,19 +628,22 @@ internal sealed class NetEaseProviderClient : ILyricProviderClient
                 bool exactEditionMatch = (candEditions ^ targetEditions) == TrackMatcher.EditionFlags.None;
                 bool unrequestedClean = (candEditions & ~targetEditions) == TrackMatcher.EditionFlags.None;
                 bool hasOfficialAlbum = !string.IsNullOrWhiteSpace(album);
+                bool albumMatchesTarget = !string.IsNullOrWhiteSpace(track.Album) &&
+                                          TrackMatcher.ComputeAlbumSimilarity(track.Album, album) >= 0.85;
 
                 if (hasOfficialAlbum && durationMs is > 0 && unrequestedClean)
                 {
-                    int tier = exactEditionMatch ? 3 : 1;
-                    context.ObserveAuthoritativeCatalogRelease(durationMs.Value, tier, learnableTitleAliases, allArtistTokens);
+                    int tier = exactEditionMatch ? (albumMatchesTarget ? 5 : 3) : 1;
+                    context.ObserveAuthoritativeCatalogRelease(durationMs.Value, tier, learnableTitleAliases, matchedTargetArtistAliases);
                 }
                 else
                 {
-                    context.LearnAliasesOnly(learnableTitleAliases, allArtistTokens);
+                    context.LearnAliasesOnly(learnableTitleAliases, matchedTargetArtistAliases);
                 }
             }
 
-            bool officialAlbum = !string.IsNullOrWhiteSpace(album) && durationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs;
+            bool officialAlbum = !string.IsNullOrWhiteSpace(album);
+            bool verifiedFullAlbum = officialAlbum && durationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs;
             var candidate = new LyricCandidate(
                 Source: new SourceRef(LyricProvider.NetEase, id.ToString(CultureInfo.InvariantCulture)),
                 Title: name,
@@ -619,14 +659,14 @@ internal sealed class NetEaseProviderClient : ILyricProviderClient
                 AllTitles: titles,
                 AllArtists: allArtistTokens,
                 HasOfficialAlbum: officialAlbum,
-                HasVerifiedAlbumId: officialAlbum,
+                HasVerifiedAlbumId: verifiedFullAlbum,
                 ProviderScoreOffset: 0.0,
                 ExtraEditions: TrackMatcher.EditionFlags.None,
                 Evaluation: eval));
         }
 
-        // Re-score NetEase's own list immediately if an authoritative studio duration was learned mid-loop (crushing 72s fake covers!).
-        if (context is not null && context.AuthoritativeDurationMs is > 0)
+        // Re-score NetEase's own list immediately if an authoritative studio duration or alias was learned mid-loop (crushing 72s fake covers!).
+        if (context is { HasAnyEnrichment: true })
         {
             for (int i = 0; i < rawItems.Count; i++)
             {
@@ -788,15 +828,12 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
                 continue;
             }
 
-            bool hasOfficialAlbum = (!string.IsNullOrWhiteSpace(song.AlbumMid) || !string.IsNullOrWhiteSpace(song.AlbumName)) &&
-                                    (song.DurationMs is null or >= TrackMatcher.SuspiciousShortDurationThresholdMs);
+            bool hasOfficialAlbum = !string.IsNullOrWhiteSpace(song.AlbumMid) || !string.IsNullOrWhiteSpace(song.AlbumName);
             bool hasVerifiedAlbumMid = !string.IsNullOrWhiteSpace(song.AlbumMid) &&
                                        song.DurationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs;
 
             // Penalize stray un-albumed UGC snippets (e.g. 001am6Uw2UcUoc:512874918 48s or un-albumed 172s cuts) so official album releases rank ahead.
-            double providerOffset = string.IsNullOrWhiteSpace(song.AlbumMid) && string.IsNullOrWhiteSpace(song.AlbumName)
-                ? -0.04
-                : 0.0;
+            double providerOffset = !hasOfficialAlbum ? -0.04 : 0.0;
 
             TrackMatcher.MatchEvaluation eval = TrackMatcher.EvaluateCore(
                 effectiveTrack,
@@ -817,18 +854,26 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
                 eval.TitleScore >= 0.96 &&
                 (track.Artists.Count == 0 || eval.ArtistScore >= 0.95))
             {
+                var matchedTargetSingers = track.Artists.Count > 0
+                    ? song.Singers.Where(s => TrackMatcher.DoesSingleArtistEntryMatchTarget(new[] { s }, track.Artists)).ToList()
+                    : new List<string>();
+
                 TrackMatcher.EditionFlags candEditions = TrackMatcher.DetectEditions(song.DisplayTitle) | TrackMatcher.DetectEditions(song.AlbumName);
                 bool exactEditionMatch = (candEditions ^ targetEditions) == TrackMatcher.EditionFlags.None;
                 bool unrequestedClean = (candEditions & ~targetEditions) == TrackMatcher.EditionFlags.None;
+                bool albumMatchesTarget = !string.IsNullOrWhiteSpace(track.Album) &&
+                                          TrackMatcher.ComputeAlbumSimilarity(track.Album, song.AlbumName) >= 0.85;
 
                 if (hasOfficialAlbum && song.DurationMs is > 0 && unrequestedClean)
                 {
-                    int tier = exactEditionMatch ? (hasVerifiedAlbumMid ? 3 : 2) : 1;
-                    context.ObserveAuthoritativeCatalogRelease(song.DurationMs.Value, tier, song.LearnedTitleAliases, song.Singers);
+                    int tier = exactEditionMatch
+                        ? (albumMatchesTarget ? (hasVerifiedAlbumMid ? 5 : 4) : (hasVerifiedAlbumMid ? 3 : 2))
+                        : 1;
+                    context.ObserveAuthoritativeCatalogRelease(song.DurationMs.Value, tier, song.LearnedTitleAliases, matchedTargetSingers);
                 }
                 else
                 {
-                    context.LearnAliasesOnly(song.LearnedTitleAliases, song.Singers);
+                    context.LearnAliasesOnly(song.LearnedTitleAliases, matchedTargetSingers);
                 }
             }
 
@@ -853,7 +898,7 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
                 Evaluation: eval));
         }
 
-        if (context is not null && context.AuthoritativeDurationMs is > 0)
+        if (context is { HasAnyEnrichment: true })
         {
             for (int i = 0; i < details.Count; i++)
             {
@@ -865,20 +910,15 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
         return details;
     }
 
-    private static int CompareQqCandidateDetails(ProviderCandidateDetail a, ProviderCandidateDetail b)
+    internal static int CompareQqCandidateDetails(ProviderCandidateDetail a, ProviderCandidateDetail b)
     {
-        double diff = Math.Abs(a.Candidate.MatchScore - b.Candidate.MatchScore);
-        if (diff <= 0.015 && a.HasVerifiedAlbumId != b.HasVerifiedAlbumId)
-        {
-            return a.HasVerifiedAlbumId ? -1 : 1;
-        }
+        int c = b.Candidate.MatchScore.CompareTo(a.Candidate.MatchScore);
+        if (c != 0) return c;
 
-        if (diff <= 0.015 && a.HasOfficialAlbum != b.HasOfficialAlbum)
-        {
-            return a.HasOfficialAlbum ? -1 : 1;
-        }
+        c = b.HasVerifiedAlbumId.CompareTo(a.HasVerifiedAlbumId);
+        if (c != 0) return c;
 
-        return b.Candidate.MatchScore.CompareTo(a.Candidate.MatchScore);
+        return b.HasOfficialAlbum.CompareTo(a.HasOfficialAlbum);
     }
 
     private async Task<List<QqRawSong>> TrySearchDesktopMusicuAsync(
@@ -1290,14 +1330,10 @@ internal sealed class KugouProviderClient : ILyricProviderClient
             matchedSongs.Sort((a, b) =>
             {
                 int cmp = b.Evaluation.Score.CompareTo(a.Evaluation.Score);
-                if (Math.Abs(a.Evaluation.Score - b.Evaluation.Score) <= 0.01)
-                {
-                    bool albumA = !string.IsNullOrWhiteSpace(a.AlbumName);
-                    bool albumB = !string.IsNullOrWhiteSpace(b.AlbumName);
-                    if (albumA != albumB) return albumA ? -1 : 1;
-                }
-
-                return cmp;
+                if (cmp != 0) return cmp;
+                bool albumA = !string.IsNullOrWhiteSpace(a.AlbumName);
+                bool albumB = !string.IsNullOrWhiteSpace(b.AlbumName);
+                return albumB.CompareTo(albumA);
             });
         }
 
@@ -1338,9 +1374,10 @@ internal sealed class KugouProviderClient : ILyricProviderClient
                 }
             }
         }
-        else if (!hasSongCatalogPayload)
+
+        if (details.Count == 0)
         {
-            // Resilient fallback when Step-1 endpoint is unreachable or mocked out in offline unit tests.
+            // Resilient fallback when Step-1 song search missed the track, Step-2 hash lookup returned 0 candidates, or Step-1 was mocked out.
             await CollectKugouLyricCandidatesAsync(
                 effectiveTrack,
                 query,
@@ -1377,9 +1414,18 @@ internal sealed class KugouProviderClient : ILyricProviderClient
             return;
         }
 
+        string albumName = JsonNodeHelpers.StripHighlightTags(JsonNodeHelpers.Str(JsonNodeHelpers.Field(item, "album_name")));
+        TrackMatcher.EditionFlags songEditions = TrackMatcher.DetectEditions(songName) | TrackMatcher.DetectEditions(albumName);
+
         long? durSec = JsonNodeHelpers.Long(JsonNodeHelpers.Field(item, "duration"));
         long? durationMs = durSec is > 0 ? durSec.Value * 1000L : null;
-        if (!allowShortSnippets && durationMs is > 0 and < TrackMatcher.SuspiciousShortDurationThresholdMs)
+
+        // Only hard-reject < 85s in Step 1 when authoritative/target duration is >= 85s, it's a ShortCut (铃声/片段), or it lacks an official album!
+        if (!allowShortSnippets &&
+            durationMs is > 0 and < TrackMatcher.SuspiciousShortDurationThresholdMs &&
+            (effectiveTrack.DurationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs ||
+             songEditions.HasFlag(TrackMatcher.EditionFlags.ShortCut) ||
+             string.IsNullOrWhiteSpace(albumName)))
         {
             return;
         }
@@ -1393,9 +1439,7 @@ internal sealed class KugouProviderClient : ILyricProviderClient
 
         string singerRaw = JsonNodeHelpers.StripHighlightTags(JsonNodeHelpers.Str(JsonNodeHelpers.Field(item, "singername")));
         string[] artists = string.IsNullOrWhiteSpace(singerRaw) ? Array.Empty<string>() : new[] { singerRaw };
-        string albumName = JsonNodeHelpers.StripHighlightTags(JsonNodeHelpers.Str(JsonNodeHelpers.Field(item, "album_name")));
 
-        TrackMatcher.EditionFlags songEditions = TrackMatcher.DetectEditions(songName) | TrackMatcher.DetectEditions(albumName);
         TrackMatcher.MatchEvaluation eval = TrackMatcher.EvaluateCore(
             effectiveTrack,
             titles,
@@ -1448,7 +1492,8 @@ internal sealed class KugouProviderClient : ILyricProviderClient
             timeoutMs,
             cancel).ConfigureAwait(false);
 
-        bool officialAlbum = !string.IsNullOrWhiteSpace(albumName) && durationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs;
+        bool officialAlbum = !string.IsNullOrWhiteSpace(albumName);
+        bool verifiedFullAlbum = officialAlbum && durationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs;
 
         foreach (JsonNode? cand in JsonNodeHelpers.Items(JsonNodeHelpers.Field(json, "candidates")).Take(6))
         {
@@ -1468,9 +1513,17 @@ internal sealed class KugouProviderClient : ILyricProviderClient
 
             string singer = JsonNodeHelpers.Str(JsonNodeHelpers.Field(cand, "singer")) ?? string.Empty;
             long? candDurMs = JsonNodeHelpers.Long(JsonNodeHelpers.Field(cand, "duration"));
-            long? resolvedDurMs = candDurMs is > 0 ? candDurMs : durationMs;
+            // Only inherit durationMs when querying a specific Kugou Step-1 song hash; never stamp requested target duration onto hashless candidates!
+            long? resolvedDurMs = candDurMs is > 0
+                ? candDurMs
+                : (!string.IsNullOrWhiteSpace(hash) ? durationMs : null);
 
-            if (!allowShortSnippets && resolvedDurMs is > 0 and < TrackMatcher.SuspiciousShortDurationThresholdMs)
+            TrackMatcher.EditionFlags candEditions = TrackMatcher.DetectEditions(candSongName) | songEditions;
+            if (!allowShortSnippets &&
+                resolvedDurMs is > 0 and < TrackMatcher.SuspiciousShortDurationThresholdMs &&
+                (effectiveTrack.DurationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs ||
+                 candEditions.HasFlag(TrackMatcher.EditionFlags.ShortCut) ||
+                 !officialAlbum))
             {
                 continue;
             }
@@ -1503,7 +1556,7 @@ internal sealed class KugouProviderClient : ILyricProviderClient
                 AllTitles: titles,
                 AllArtists: artists,
                 HasOfficialAlbum: officialAlbum,
-                HasVerifiedAlbumId: officialAlbum,
+                HasVerifiedAlbumId: verifiedFullAlbum,
                 ProviderScoreOffset: 0.0,
                 ExtraEditions: songEditions,
                 Evaluation: eval));
@@ -1646,7 +1699,7 @@ internal sealed class LrclibProviderClient : ILyricProviderClient
                 artistAliases,
                 TrackMatcher.EditionFlags.None);
 
-            bool officialAlbum = !string.IsNullOrWhiteSpace(album) && durationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs;
+            bool officialAlbum = !string.IsNullOrWhiteSpace(album);
             var candidate = new LyricCandidate(
                 Source: new SourceRef(LyricProvider.LRCLIB, idKey),
                 Title: title,

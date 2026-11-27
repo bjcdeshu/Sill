@@ -555,6 +555,208 @@ public sealed class V020LyricsAccuracyRegressionTests : IDisposable
     }
 
     [Fact]
+    public void P1_CompareCandidates_And_QqSort_SatisfyStrictWeakOrderTransitivityAcrossFuzzedCandidates()
+    {
+        var settings = LyricSettings.CreateDefault();
+        var rng = new Random(20261127);
+        SyncLevel[] syncs = { SyncLevel.Plain, SyncLevel.LineSynced, SyncLevel.SyllableSynced, SyncLevel.Instrumental };
+        LyricProvider[] providers = { LyricProvider.NetEase, LyricProvider.QQMusic, LyricProvider.Kugou, LyricProvider.LRCLIB };
+        long?[] durations = { null, 48_000L, 59_036L, 172_000L, 240_000L, 243_000L, 269_000L, 534_532L };
+        double[] trickyScores = { 0.55, 0.62, 0.86, 0.879, 0.88, 0.900, 0.904, 0.908, 0.92, 0.949, 0.950, 0.955, 0.960, 1.00 };
+
+        foreach (long? authDur in new long?[] { null, 240_000L, 534_532L })
+        {
+            var pool = new List<LyricCandidate>(60);
+            for (int i = 0; i < 60; i++)
+            {
+                double score = i < trickyScores.Length
+                    ? trickyScores[i]
+                    : Math.Round(0.50 + rng.NextDouble() * 0.50, 4);
+                pool.Add(new LyricCandidate(
+                    Source: new SourceRef(providers[rng.Next(providers.Length)], $"id-{i}"),
+                    Title: $"Song {i}",
+                    Artist: "Artist",
+                    Album: i % 2 == 0 ? "Album" : string.Empty,
+                    DurationMs: durations[rng.Next(durations.Length)],
+                    Sync: syncs[rng.Next(syncs.Length)],
+                    MatchScore: score,
+                    EditionTag: string.Empty));
+            }
+
+            int Cmp(LyricCandidate a, LyricCandidate b) => LyricsEngine.CompareCandidates(
+                a.Sync, a.MatchScore, a.Source.Provider, a.DurationMs,
+                b.Sync, b.MatchScore, b.Source.Provider, b.DurationMs,
+                authDur, settings, instrumentalRequested: false);
+
+            // Exhaustive O(N^3) verification of irreflexivity, antisymmetry, and transitivity across all 216,000 triples!
+            for (int i = 0; i < pool.Count; i++)
+            {
+                Assert.Equal(0, Cmp(pool[i], pool[i]));
+                for (int j = 0; j < pool.Count; j++)
+                {
+                    int ij = Math.Sign(Cmp(pool[i], pool[j]));
+                    int ji = Math.Sign(Cmp(pool[j], pool[i]));
+                    Assert.Equal(-ji, ij);
+
+                    if (ij <= 0)
+                    {
+                        for (int k = 0; k < pool.Count; k++)
+                        {
+                            if (Cmp(pool[j], pool[k]) <= 0)
+                            {
+                                Assert.True(Cmp(pool[i], pool[k]) <= 0, $"Intransitivity detected at ({i}, {j}, {k}) with authDur={authDur}");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stress .NET IntroSort across 25 random shuffles of the 60-element list
+            for (int trial = 0; trial < 25; trial++)
+            {
+                List<LyricCandidate> copy = pool.OrderBy(_ => rng.Next()).ToList();
+                copy.Sort(Cmp);
+                for (int idx = 0; idx + 1 < copy.Count; idx++)
+                {
+                    Assert.True(Cmp(copy[idx], copy[idx + 1]) <= 0);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task P2_CreditOnlyYrcQrcFallbackToLrc_HashlessKugouDurationIsolation_AndGenuineShortAlbumTrack()
+    {
+        const string creditOnlyQrc = "<QrcInfos><LyricInfo LyricCount=\"1\"><Lyric_1 LyricType=\"1\" LyricContent=\"[0,1000]作词：方文山(0,1000)\n[1000,1000]作曲：周杰伦(1000,1000)\"/></LyricInfo></QrcInfos>";
+        string encryptedCreditQrc = QrcDecrypter.EncryptToHex(creditOnlyQrc);
+        string encryptedShortAlbumKrc = KrcDecrypter.EncryptToBase64("[1000,2000]<0,1000,0>Her <1000,1000,0>Majesty\n[4000,2000]<0,2000,0>pretty nice girl");
+
+        // 1. NetEase credit-only YRC + QQ credit-only QRC must both fall back to full timed LRC rather than failing the song!
+        var creditFallbackHandler = new MockHandler((req, _) =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            if (url.Contains("music.163.com/api/cloudsearch/pc", StringComparison.Ordinal))
+            {
+                return Task.FromResult(JsonOk("""
+                    {"result":{"songs":[{"id":501,"name":"测试曲","ar":[{"name":"测试歌手"}],"al":{"name":"测试专辑"},"dt":210000}]}}
+                    """));
+            }
+
+            if (url.Contains("interface3.music.163.com/api/song/lyric/v1", StringComparison.Ordinal))
+            {
+                return Task.FromResult(JsonOk("""
+                    {
+                      "yrc": { "lyric": "{\"t\":0,\"c\":[{\"tx\":\"作词: 甲\"}]}\n{\"t\":1000,\"c\":[{\"tx\":\"作曲: 乙\"}]}" },
+                      "lrc": { "lyric": "[00:00.00]作词: 甲\n[00:12.00]第一句真实歌词\n[00:16.00]第二句真实歌词\n[00:20.00]第三句真实歌词" }
+                    }
+                    """));
+            }
+
+            if (url.Contains("c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg", StringComparison.Ordinal))
+            {
+                return Task.FromResult(XmlOk($"<qqlyric><content><![CDATA[{encryptedCreditQrc}]]></content></qqlyric>"));
+            }
+
+            if (url.Contains("c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg", StringComparison.Ordinal))
+            {
+                return Task.FromResult(JsonOk("""
+                    {"lyric":"[00:00.00]作词：方文山\n[00:15.00]窗外的麻雀\n[00:19.00]在电线杆上多嘴\n[00:23.00]你说这一句"}
+                    """));
+            }
+
+            return Task.FromResult(JsonOk("{}"));
+        });
+
+        using (var engine = new LyricsEngine(Path.Combine(_tempDir, "CreditFallback"), creditFallbackHandler))
+        {
+            var netEaseOnly = LyricSettings.CreateDefault() with { EnabledProviders = new[] { LyricProvider.NetEase } };
+            var t1 = new TrackMetadata(new TrackKey("cf1"), "测试曲", new[] { "测试歌手" }, string.Empty, null);
+            LyricsResolveResult neRes = await engine.ResolveAsync(t1, new TrackPreference(null, 0), netEaseOnly, forceBypassCache: true, CancellationToken.None);
+            Assert.NotNull(neRes.Document);
+            Assert.Equal(SyncLevel.LineSynced, neRes.Document!.Sync);
+            Assert.Contains(neRes.Document.Lines, l => l.Text.Contains("第一句真实歌词", StringComparison.Ordinal));
+
+            LyricDocument? qqFetched = await engine.FetchBySourceAsync(new SourceRef(LyricProvider.QQMusic, "001mid:8888"), preferSimplifiedChinese: true, CancellationToken.None);
+            Assert.NotNull(qqFetched);
+            Assert.Equal(SyncLevel.LineSynced, qqFetched!.Sync);
+            Assert.Contains(qqFetched.Lines, l => l.Text.Contains("窗外的麻雀", StringComparison.Ordinal));
+        }
+
+        // 2. Hashless Kugou fallback (when Step-2 hash lookup returns empty candidates) must NEVER stamp target's 240,000ms onto a duration-less candidate!
+        var kugouHashlessHandler = new MockHandler((req, _) =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            if (url.Contains("mobilecdn.kugou.com/api/v3/search/song", StringComparison.Ordinal))
+            {
+                return Task.FromResult(JsonOk("""
+                    {"status":1,"data":{"info":[{"hash":"deadhash123","songname":"Mystery Song","singername":"Artist X","album_name":"LP","duration":240}]}}
+                    """));
+            }
+
+            if (url.Contains("lyrics.kugou.com/search", StringComparison.Ordinal))
+            {
+                if (url.Contains("hash=deadhash123", StringComparison.Ordinal))
+                {
+                    // Step-2 with hash returns 0 candidates -> must fall back to hashless search!
+                    return Task.FromResult(JsonOk("""{"status":200,"candidates":[]}"""));
+                }
+
+                // Hashless candidate omits "duration" -> DurationMs MUST stay null, NOT inherit 240,000ms!
+                return Task.FromResult(JsonOk("""
+                    {"status":200,"candidates":[{"id":"hashless1","accesskey":"ak1","song":"Mystery Song","singer":"Artist X"}]}
+                    """));
+            }
+
+            return Task.FromResult(JsonOk("{}"));
+        });
+
+        using (var kgEngine = new LyricsEngine(Path.Combine(_tempDir, "KgIsolation"), kugouHashlessHandler))
+        {
+            var targetWithDur = new TrackMetadata(new TrackKey("m1"), "Mystery Song", new[] { "Artist X" }, string.Empty, DurationMs: 240_000);
+            var kgSettings = LyricSettings.CreateDefault() with { EnabledProviders = new[] { LyricProvider.Kugou } };
+            IReadOnlyList<LyricCandidate> cands = await kgEngine.SearchAsync(targetWithDur, "Mystery Song Artist X", kgSettings, CancellationToken.None);
+            LyricCandidate single = Assert.Single(cands);
+            Assert.Equal("hashless1:ak1", single.Source.Id);
+            Assert.Null(single.DurationMs);
+        }
+
+        // 3. Genuine < 85s studio track on an official album ("Her Majesty" - 23s) resolves when no >= 85s studio track exists
+        var shortStudioHandler = new MockHandler((req, _) =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            if (url.Contains("mobilecdn.kugou.com/api/v3/search/song", StringComparison.Ordinal))
+            {
+                return Task.FromResult(JsonOk("""
+                    {"status":1,"data":{"info":[{"hash":"hm23hash","songname":"Her Majesty","singername":"The Beatles","album_name":"Abbey Road","duration":23}]}}
+                    """));
+            }
+
+            if (url.Contains("lyrics.kugou.com/search", StringComparison.Ordinal))
+            {
+                return Task.FromResult(JsonOk("""
+                    {"status":200,"candidates":[{"id":"hm23","accesskey":"hmak","song":"Her Majesty","singer":"The Beatles","duration":23000}]}
+                    """));
+            }
+
+            if (url.Contains("lyrics.kugou.com/download", StringComparison.Ordinal))
+            {
+                return Task.FromResult(JsonOk($$"""{"status":200,"content":"{{encryptedShortAlbumKrc}}"}"""));
+            }
+
+            return Task.FromResult(JsonOk("{}"));
+        });
+
+        using (var shortEngine = new LyricsEngine(Path.Combine(_tempDir, "ShortAlbum"), shortStudioHandler))
+        {
+            var hmTrack = new TrackMetadata(new TrackKey("hm"), "Her Majesty", new[] { "The Beatles" }, string.Empty, DurationMs: null);
+            LyricsResolveResult hmRes = await shortEngine.ResolveAsync(hmTrack, new TrackPreference(null, 0), LyricSettings.CreateDefault(), forceBypassCache: true, CancellationToken.None);
+            Assert.NotNull(hmRes.Document);
+            Assert.Equal(LyricProvider.Kugou, hmRes.Document!.Source.Provider);
+            Assert.Equal(23_000L, hmRes.Document.InferredDurationMs);
+        }
+    }
+
+    [Fact]
     public async Task LiveApiGate_JayChou_MaoBuyi_Sparkle_Huahuo_EndToEndResolution()
     {
         if (!string.Equals(Environment.GetEnvironmentVariable("SILL_RUN_LIVE_LYRICS_VERIFY"), "1", StringComparison.Ordinal))

@@ -434,16 +434,63 @@ public static partial class TrackMatcher
                text.Contains("此歌曲为没有填词", StringComparison.Ordinal);
     }
 
-    private static bool IsCreditOnlyLine(string text)
+    internal static bool IsCreditOnlyLine(string text)
     {
         return text.StartsWith("作词", StringComparison.Ordinal) ||
+               text.StartsWith("作詞", StringComparison.Ordinal) ||
                text.StartsWith("作曲", StringComparison.Ordinal) ||
                text.StartsWith("编曲", StringComparison.Ordinal) ||
+               text.StartsWith("編曲", StringComparison.Ordinal) ||
                text.StartsWith("制作人", StringComparison.Ordinal) ||
+               text.StartsWith("製作人", StringComparison.Ordinal) ||
+               text.StartsWith("监制", StringComparison.Ordinal) ||
+               text.StartsWith("出品", StringComparison.Ordinal) ||
                text.StartsWith("词：", StringComparison.Ordinal) ||
                text.StartsWith("曲：", StringComparison.Ordinal) ||
                text.StartsWith("词:", StringComparison.Ordinal) ||
                text.StartsWith("曲:", StringComparison.Ordinal);
+    }
+
+    internal static bool DoesSingleArtistEntryMatchTarget(
+        IEnumerable<string> singleArtistEntryTokens,
+        IReadOnlyList<string> targetArtists)
+    {
+        if (targetArtists.Count == 0)
+        {
+            return false;
+        }
+
+        List<string> normEntry = ExtractNormalizedArtists(singleArtistEntryTokens);
+        List<string> normTargets = ExtractNormalizedArtists(targetArtists);
+        if (normEntry.Count == 0 || normTargets.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (string t in normTargets)
+        {
+            if (normEntry.Any(e => e == t))
+            {
+                return true;
+            }
+
+            if (t.Length >= 2 && normEntry.Any(e => e.Length >= 2 && (e.Contains(t, StringComparison.Ordinal) || t.Contains(e, StringComparison.Ordinal))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static double ComputeAlbumSimilarity(string? targetAlbum, string? candidateAlbum)
+    {
+        if (string.IsNullOrWhiteSpace(targetAlbum) || string.IsNullOrWhiteSpace(candidateAlbum))
+        {
+            return 0.0;
+        }
+
+        return ComputeTextSimilarity(targetAlbum, candidateAlbum);
     }
 
     private static double ComputeBestTitleScore(string targetTitle, IReadOnlyList<string> candidateTitles)
