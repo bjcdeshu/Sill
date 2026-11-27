@@ -14,7 +14,7 @@
     <MicrosoftNetTestSdkVersion>17.13.0</MicrosoftNetTestSdkVersion>
     <XunitVersion>2.9.3</XunitVersion>
     <XunitRunnerVisualStudioVersion>3.0.2</XunitRunnerVisualStudioVersion>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>Sill Contributors</Authors>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
   </PropertyGroup>
