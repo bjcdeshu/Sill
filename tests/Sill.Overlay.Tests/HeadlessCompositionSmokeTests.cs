@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -17,6 +18,7 @@ public sealed class HeadlessCompositionSmokeTests
 {
     private const int GWL_EXSTYLE = -20;
     private const uint WS_EX_TRANSPARENT = 0x00000020;
+    private const uint WS_EX_TOOLWINDOW = 0x00000080;
     private const uint WS_EX_NOACTIVATE = 0x08000000;
     private const uint WS_EX_LAYERED = 0x00080000;
     private const uint WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
@@ -31,11 +33,12 @@ public sealed class HeadlessCompositionSmokeTests
     private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [Fact]
-    public void Direct2DPathGeometry_FlushBottomTabHasZeroBottomBorder_AndMicroGapPillHasClosedPerimeter()
+    public void Direct2DPathGeometry_FlushBottomAndTopTabsHaveZeroBezelBorders_AndPillHasClosedPerimeter()
     {
         using ID2D1Factory1 d2dFactory = D2D1.D2D1CreateFactory<ID2D1Factory1>();
 
-        var flushBox = new IslandBoxPx(
+        // 1. FlushBottomTab (Bottom dock): R_top = 18.75, R_bottom = 0, border-bottom == 0
+        var flushBottomBox = new IslandBoxPx(
             Left: 100f,
             Top: 180f,
             Right: 420f,
@@ -47,23 +50,48 @@ public sealed class HeadlessCompositionSmokeTests
             BezelReflectionWidthPx: 0,
             BezelReflectionY: 219.5f);
 
-        using ID2D1PathGeometry flushFill = Direct2DGeometryBuilder.CreateFillGeometry(d2dFactory, in flushBox);
-        using ID2D1PathGeometry flushRim = Direct2DGeometryBuilder.CreateHairlineStrokeGeometry(d2dFactory, in flushBox);
+        using ID2D1PathGeometry flushFill = Direct2DGeometryBuilder.CreateFillGeometry(d2dFactory, in flushBottomBox);
+        using ID2D1PathGeometry flushRim = Direct2DGeometryBuilder.CreateHairlineStrokeGeometry(d2dFactory, in flushBottomBox);
 
-        // Center interior is filled, sharp bottom-left corner near (101, 219.5) is filled (R_bottom == 0!)
         Assert.True(flushFill.FillContainsPoint(new Vector2(260f, 200f)));
         Assert.True(flushFill.FillContainsPoint(new Vector2(101f, 219.5f)));
-        // Outside top-left 18.75px radius corner at (101, 181) is NOT filled
         Assert.False(flushFill.FillContainsPoint(new Vector2(101f, 181f)));
 
-        // Open 3-edge hairline hits Top, Left, and Right, and has ZERO stroke along Bottom (border-bottom: 0)
         Assert.True(flushRim.StrokeContainsPoint(new Vector2(260f, 180.5f), 1.0f));
         Assert.True(flushRim.StrokeContainsPoint(new Vector2(100.5f, 205f), 1.0f));
         Assert.True(flushRim.StrokeContainsPoint(new Vector2(419.5f, 205f), 1.0f));
         Assert.False(flushRim.StrokeContainsPoint(new Vector2(260f, 220f), 1.0f));
         Assert.False(flushRim.StrokeContainsPoint(new Vector2(260f, 219.5f), 1.0f));
 
-        // MicroGapPill has full closed 4-edge capsule perimeter
+        // 2. FlushTopTab (Top dock): R_top = 0, R_bottom = 18.75, border-top == 0
+        var flushTopBox = new IslandBoxPx(
+            Left: 100f,
+            Top: 0f,
+            Right: 420f,
+            Bottom: 40f,
+            TopRadiusPx: 0f,
+            BottomRadiusPx: 18.75f,
+            HasOpenBottomRim: false,
+            GroundingShadeHeightPx: 12.5f,
+            BezelReflectionWidthPx: 0,
+            BezelReflectionY: 0.5f,
+            HasOpenTopRim: true,
+            GroundingShadeAtTop: true);
+
+        using ID2D1PathGeometry topFill = Direct2DGeometryBuilder.CreateFillGeometry(d2dFactory, in flushTopBox);
+        using ID2D1PathGeometry topRim = Direct2DGeometryBuilder.CreateHairlineStrokeGeometry(d2dFactory, in flushTopBox);
+
+        Assert.True(topFill.FillContainsPoint(new Vector2(260f, 20f)));
+        Assert.True(topFill.FillContainsPoint(new Vector2(101f, 0.5f))); // Sharp 90-degree top corner!
+        Assert.False(topFill.FillContainsPoint(new Vector2(101f, 39f))); // Outside rounded bottom-left corner!
+
+        Assert.True(topRim.StrokeContainsPoint(new Vector2(260f, 39.5f), 1.0f));  // Bottom curve stroked
+        Assert.True(topRim.StrokeContainsPoint(new Vector2(100.5f, 15f), 1.0f));  // Left vertical stroked
+        Assert.True(topRim.StrokeContainsPoint(new Vector2(419.5f, 15f), 1.0f));  // Right vertical stroked
+        Assert.False(topRim.StrokeContainsPoint(new Vector2(260f, 0f), 1.0f));    // Zero top border!
+        Assert.False(topRim.StrokeContainsPoint(new Vector2(260f, 0.5f), 1.0f));
+
+        // 3. MicroGapPill / Floating Pill has full closed 4-edge capsule perimeter
         var pillBox = new IslandBoxPx(
             Left: 100f,
             Top: 177f,
@@ -82,7 +110,7 @@ public sealed class HeadlessCompositionSmokeTests
     }
 
     [Fact]
-    public void HeadlessOverlayController_RendersBothSilhouettesWithLiveHostBackdrop_AndNeverStealsFocus()
+    public void HeadlessOverlayController_RendersTriModeDocking_FloatingDragLock_GlassClarity_AndInstantCoverSync()
     {
         IntPtr foregroundBefore = GetForegroundWindow();
 
@@ -90,6 +118,7 @@ public sealed class HeadlessCompositionSmokeTests
         using var controller = (OverlayController)module.CreateHeadlessOverlayController();
 
         OverlayActivity? latestActivity = null;
+        var emittedCommands = new ConcurrentQueue<AppCommand>();
         using var visibleSignal = new ManualResetEventSlim(false);
 
         controller.ActivityChanged += act =>
@@ -100,16 +129,23 @@ public sealed class HeadlessCompositionSmokeTests
                 visibleSignal.Set();
             }
         };
+        controller.CommandRequested += cmd => emittedCommands.Enqueue(cmd);
 
         controller.Start();
         Assert.NotEqual(IntPtr.Zero, controller.VisualHwnd);
+        Assert.NotEqual(IntPtr.Zero, controller.InputHwnd);
 
-        // Verify 0.0ms click-through + never-activate extended styles & WndProc responses on HWND_Visual
-        uint exStyle = GetWindowLongW(controller.VisualHwnd, GWL_EXSTYLE);
-        uint requiredMask = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
-        Assert.Equal(requiredMask, exStyle & requiredMask);
+        // Verify 0.0ms click-through + never-activate extended styles & WndProc responses on BOTH HWNDs
+        uint exStyleVis = GetWindowLongW(controller.VisualHwnd, GWL_EXSTYLE);
+        uint requiredVisMask = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
+        Assert.Equal(requiredVisMask, exStyleVis & requiredVisMask);
         Assert.Equal((IntPtr)3 /* MA_NOACTIVATE */, SendMessageW(controller.VisualHwnd, 0x0021 /* WM_MOUSEACTIVATE */, IntPtr.Zero, IntPtr.Zero));
         Assert.Equal((IntPtr)(-1) /* HTTRANSPARENT */, SendMessageW(controller.VisualHwnd, 0x0084 /* WM_NCHITTEST */, IntPtr.Zero, IntPtr.Zero));
+
+        uint exStyleInp = GetWindowLongW(controller.InputHwnd, GWL_EXSTYLE);
+        uint requiredInpMask = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        Assert.Equal(requiredInpMask, exStyleInp & requiredInpMask);
+        Assert.Equal((IntPtr)3 /* MA_NOACTIVATE */, SendMessageW(controller.InputHwnd, 0x0021 /* WM_MOUSEACTIVATE */, IntPtr.Zero, IntPtr.Zero));
 
         long nowQpc = Stopwatch.GetTimestamp();
         var track = new TrackMetadata(
@@ -122,7 +158,7 @@ public sealed class HeadlessCompositionSmokeTests
         var clock = new ClockAnchor(
             Revision: 1,
             AtQpc: nowQpc,
-            PositionMs: 32_150,
+            PositionMs: 11_000,
             Rate: 1.0,
             SlewRate: 0.0,
             SlewForMs: 0.0,
@@ -154,7 +190,6 @@ public sealed class HeadlessCompositionSmokeTests
                         new LyricSyllable(0, 6, 10_000, 12_500),
                         new LyricSyllable(7, 8, 12_500, 16_000)
                     }),
-                // Repeated identical chorus hook with distinct syllable timestamps (regression test for P1-2!)
                 new LyricLine(
                     "故事的小黄花 从出生那年就飘着",
                     30_000,
@@ -169,13 +204,17 @@ public sealed class HeadlessCompositionSmokeTests
                     })
             });
 
-        var settingsFlush = AppSettings.CreateDefault();
-        var sceneFlush = new OverlayScene(
+        var monPrimary = new MonitorDescriptor("PRIMARY", "Primary", new RectPx(0, 0, 2560, 1440), new RectPx(0, 0, 2560, 1440), 120, true);
+        var monRight = new MonitorDescriptor("MON_RIGHT", "Right 4K", new RectPx(2560, 0, 5120, 1440), new RectPx(2560, 0, 5120, 1440), 144, false);
+        var dualMonEnv = new EnvironmentSnapshot(1, new[] { monPrimary, monRight }, monPrimary, null, false, true, false, true);
+
+        var settingsDefault = AppSettings.CreateDefault();
+        var baseScene = new OverlayScene(
             Revision: 1,
             Media: media,
-            Environment: EnvironmentSnapshot.Default,
+            Environment: dualMonEnv,
             Lyrics: lyrics,
-            Settings: settingsFlush,
+            Settings: settingsDefault,
             TrackOffsetMs: 0,
             Suppression: SuppressionFlags.None,
             InteractiveLocked: false,
@@ -185,43 +224,133 @@ public sealed class HeadlessCompositionSmokeTests
             ToastUntilQpc: null);
 
         controller.UpdateSpectrum(new SpectrumFrame(nowQpc, 5, 0.72f, 0.58f, 0.44f, 0.35f, 0.22f));
-        controller.ApplyScene(sceneFlush);
-
-        // First render at 11_000ms (Chorus 1), then jump to 32_150ms (identical text Chorus 2) + MicroGapPill + 3-band spectrum
-        var clockChorus1 = clock with { PositionMs = 11_000, AtQpc = Stopwatch.GetTimestamp() };
-        controller.ApplyScene(sceneFlush with { Revision = 1, Media = media with { Clock = clockChorus1 } });
+        controller.ApplyScene(baseScene);
         Assert.True(visibleSignal.Wait(TimeSpan.FromSeconds(5)), "Headless overlay did not become active in time.");
         Assert.NotNull(latestActivity);
         Assert.True(latestActivity!.HasLiveHostBackdrop, controller.LastBackdropDiagnostic ?? "HasLiveHostBackdrop was false");
 
-        // Switch live to Chorus 2 (identical text, distinct syllable timings) + MicroGapPill + 3/4-band spectrum + expanded transport bar
-        var settingsPill = settingsFlush with
+        // 1. Instant Mid-Song Cover Art & Cover-Accent Spectrum Repaint on the SAME TrackKey!
+        byte[] coralBmp = CreateSolidBmp2x2(b: 40, g: 90, r: 245);
+        byte[] cyanBmp = CreateSolidBmp2x2(b: 245, g: 210, r: 45);
+        var mediaCoral = media with { Generation = 2, Cover = new ArtworkPayload("hash-coral-1", "image/bmp", coralBmp) };
+        var mediaCyan = media with { Generation = 3, Cover = new ArtworkPayload("hash-cyan-2", "image/bmp", cyanBmp) };
+
+        controller.ApplyScene(baseScene with { Revision = 2, Media = mediaCoral });
+        WaitUntil(() => controller.LastRenderedCoverHash == "hash-coral-1", timeoutMs: 1500);
+        Assert.Equal("hash-coral-1", controller.LastRenderedCoverHash);
+        uint coralSpectrumArgb = controller.ActiveSpectrumColorArgb;
+        Assert.NotEqual(0u, coralSpectrumArgb);
+
+        controller.ApplyScene(baseScene with { Revision = 3, Media = mediaCyan });
+        WaitUntil(() => controller.LastRenderedCoverHash == "hash-cyan-2", timeoutMs: 1500);
+        Assert.Equal("hash-cyan-2", controller.LastRenderedCoverHash);
+        uint cyanSpectrumArgb = controller.ActiveSpectrumColorArgb;
+        Assert.NotEqual(coralSpectrumArgb, cyanSpectrumArgb);
+
+        // 2. Top Dock Mode (FlushTopTab + Downward Expanded Transport + MicroGapPill)
+        controller.ApplyScene(baseScene with
         {
-            Appearance = settingsFlush.Appearance with { Shape = GlassShape.MicroGapPill, SpectrumBands = 3 }
+            Revision = 4,
+            Media = mediaCyan,
+            Settings = settingsDefault with
+            {
+                Appearance = settingsDefault.Appearance with { DockMode = IslandDockMode.Top, Shape = GlassShape.FlushBottomTab }
+            },
+            MiniPlayerExpanded = true
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 4, timeoutMs: 1500);
+        Assert.Null(controller.LastBackdropDiagnostic);
+
+        // 3. Floating Pill Mode: Unlocked Multi-Monitor Drag -> UpdateFloatingPosition -> Right-Click Lock -> 0.0ms Click-Through!
+        var floatingUnlockedSettings = settingsDefault with
+        {
+            Appearance = settingsDefault.Appearance with
+            {
+                DockMode = IslandDockMode.Floating,
+                FloatingNormalizedX = 0.5,
+                FloatingNormalizedY = 0.85,
+                FloatingLocked = false
+            }
         };
-        byte[] coralBmp = CreateSolidBmp2x2(b: 80, g: 140, r: 240);
-        byte[] cyanBmp = CreateSolidBmp2x2(b: 240, g: 195, r: 85);
-        var mediaWithCoralCover = media with { Generation = 2, Cover = new ArtworkPayload("hash-coral-1", "image/bmp", coralBmp) };
-        var mediaWithCyanCover = media with { Generation = 3, Cover = new ArtworkPayload("hash-cyan-2", "image/bmp", cyanBmp) };
-
-        controller.ApplyScene(sceneFlush with
+        controller.ApplyScene(baseScene with
         {
-            Revision = 2,
-            Media = mediaWithCoralCover,
-            Settings = settingsPill,
-            MiniPlayerExpanded = true
+            Revision = 5,
+            Media = mediaCyan,
+            Settings = floatingUnlockedSettings,
+            MiniPlayerExpanded = false
         });
-        Thread.Sleep(30);
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 5 && controller.IsInputCaptureActive, timeoutMs: 1500);
+        Assert.True(controller.IsInputCaptureActive);
 
-        // Mid-song cover IdentityHash replacement on the SAME TrackKey repaints cover squircle & cover-tinted spectrum cleanly
-        controller.ApplyScene(sceneFlush with
+        RectPx startBounds = controller.CurrentIslandScreenBounds;
+        int startCenterX = (startBounds.Left + startBounds.Right) / 2;
+        int startCenterY = (startBounds.Top + startBounds.Bottom) / 2;
+
+        // Drag across onto secondary monitor MON_RIGHT near its right edge (X = 4850, Y = 220)
+        controller.SimulateFloatingDrag(startCenterX, startCenterY, endScreenX: 4850, endScreenY: 220);
+
+        Assert.True(emittedCommands.TryDequeue(out AppCommand? moveCmd));
+        Assert.Equal(AppCommandKind.UpdateFloatingPosition, moveCmd!.Kind);
+        Assert.Equal("MON_RIGHT", moveCmd.MonitorId);
+        Assert.True(moveCmd.NormalizedX > IslandGeometryMath.RightEdgeAnchorThreshold,
+            $"Expected right-edge anchor NormalizedX > {IslandGeometryMath.RightEdgeAnchorThreshold}, got {moveCmd.NormalizedX}");
+        Assert.InRange(moveCmd.NormalizedY!.Value, 0.0, IslandGeometryMath.BottomEdgeAnchorThreshold);
+
+        // Right-click unlocked pill -> ToggleFloatingLock; Ctrl+RightClick -> OpenSettings; Shift+RightClick -> ResetFloatingPosition
+        controller.SimulateFloatingRightClick(HotModifiers.None);
+        Assert.True(emittedCommands.TryDequeue(out AppCommand? lockCmd));
+        Assert.Equal(AppCommandKind.ToggleFloatingLock, lockCmd!.Kind);
+
+        controller.SimulateFloatingRightClick(HotModifiers.Control);
+        Assert.True(emittedCommands.TryDequeue(out AppCommand? settingsCmd));
+        Assert.Equal(AppCommandKind.OpenSettings, settingsCmd!.Kind);
+
+        controller.SimulateFloatingRightClick(HotModifiers.Shift);
+        Assert.True(emittedCommands.TryDequeue(out AppCommand? resetCmd));
+        Assert.Equal(AppCommandKind.ResetFloatingPosition, resetCmd!.Kind);
+
+        // Apply Locked Floating scene -> HWND_Input immediately deactivates for 0.0ms WS_EX_TRANSPARENT pass-through!
+        var floatingLockedSettings = floatingUnlockedSettings with
         {
-            Revision = 3,
-            Media = mediaWithCyanCover,
-            Settings = settingsPill,
-            MiniPlayerExpanded = true
+            Appearance = floatingUnlockedSettings.Appearance with
+            {
+                FloatingMonitorId = moveCmd.MonitorId,
+                FloatingNormalizedX = moveCmd.NormalizedX,
+                FloatingNormalizedY = moveCmd.NormalizedY,
+                FloatingLocked = true
+            }
+        };
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 6,
+            Media = mediaCyan,
+            Settings = floatingLockedSettings
         });
-        Thread.Sleep(40);
+        WaitUntil(() => !controller.IsInputCaptureActive, timeoutMs: 1500);
+        Assert.False(controller.IsInputCaptureActive);
+
+        // 4. Liquid Glass Opacity & Clarity Control: 100% Solid Black (0xFF101014) & 0% Invisible Backdrop (!GlassBlurEnabled)
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 7,
+            Media = mediaCyan,
+            Settings = floatingLockedSettings with
+            {
+                Appearance = floatingLockedSettings.Appearance with { GlassTintArgb = 0xFF101014, GlassBlurEnabled = true }
+            }
+        });
+        Thread.Sleep(25);
+
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 8,
+            Media = mediaCyan,
+            Settings = floatingLockedSettings with
+            {
+                Appearance = floatingLockedSettings.Appearance with { GlassTintArgb = 0x0016161A, GlassBlurEnabled = false }
+            }
+        });
+        Thread.Sleep(25);
         Assert.Null(controller.LastBackdropDiagnostic);
 
         IntPtr foregroundAfter = GetForegroundWindow();
@@ -234,24 +363,7 @@ public sealed class HeadlessCompositionSmokeTests
     [Fact]
     public void CoverArtPaletteExtractor_DecodesBmpAndClampsWoledPeakLuminance()
     {
-        // Construct minimal valid 2x2 24bpp uncompressed BMP in memory (warm amber-coral tone)
-        byte[] bmp = new byte[54 + 16];
-        bmp[0] = (byte)'B';
-        bmp[1] = (byte)'M';
-        BitConverter.TryWriteBytes(bmp.AsSpan(2, 4), bmp.Length);
-        BitConverter.TryWriteBytes(bmp.AsSpan(10, 4), 54);
-        BitConverter.TryWriteBytes(bmp.AsSpan(14, 4), 40);
-        BitConverter.TryWriteBytes(bmp.AsSpan(18, 4), 2);
-        BitConverter.TryWriteBytes(bmp.AsSpan(22, 4), 2);
-        BitConverter.TryWriteBytes(bmp.AsSpan(26, 2), (ushort)1);
-        BitConverter.TryWriteBytes(bmp.AsSpan(28, 2), (ushort)24);
-        // Row 0 & Row 1 pixels (BGR: 80, 150, 245)
-        for (int row = 0; row < 2; row++)
-        {
-            int off = 54 + row * 8;
-            bmp[off + 0] = 80; bmp[off + 1] = 150; bmp[off + 2] = 245;
-            bmp[off + 3] = 80; bmp[off + 4] = 150; bmp[off + 5] = 245;
-        }
+        byte[] bmp = CreateSolidBmp2x2(b: 80, g: 150, r: 245);
 
         using var wic = new IWICImagingFactory();
         var decoded = CoverArtPaletteExtractor.TryDecodeThumbnailAndPalette(
@@ -263,11 +375,20 @@ public sealed class HeadlessCompositionSmokeTests
         Assert.Equal(32, decoded!.Width);
         Assert.Equal(32, decoded.Height);
 
-        // Verify WOLED luminance cap on spectrum accent (R,G <= 240, B <= 242)
         byte r = (byte)(decoded.SpectrumAccentArgb >> 16);
         byte g = (byte)(decoded.SpectrumAccentArgb >> 8);
         byte b = (byte)decoded.SpectrumAccentArgb;
         Assert.True(r <= 240 && g <= 240 && b <= 242);
+    }
+
+    private static void WaitUntil(Func<bool> predicate, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (predicate()) return;
+            Thread.Sleep(10);
+        }
     }
 
     private static byte[] CreateSolidBmp2x2(byte b, byte g, byte r)

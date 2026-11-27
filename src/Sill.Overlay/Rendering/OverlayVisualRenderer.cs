@@ -19,10 +19,8 @@ using Windows.UI.Composition.Desktop;
 namespace Sill.Overlay.Rendering;
 
 /// <summary>
-/// DirectComposition + Direct2D1 + DirectWrite RWBG WOLED 240Hz Liquid Glass renderer.
-/// - Enforces D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE (zero ClearType fringing on RWBG WOLED).
-/// - Pre-bakes 3px Gaussian-blurred dark glyph scrim + unsung &amp; sung/shine surfaces once per line.
-/// - Drives 240Hz syllable sweep, -1.0 DIP active-word float, and horizontal pan via zero-allocation InsetClips.
+/// DirectComposition + Direct2D1 + DirectWrite RWBG WOLED 240Hz Liquid Glass renderer supporting
+/// Bottom dock, Top dock, and Draggable Floating Pill silhouettes, plus smooth 0%..100% glass opacity &amp; blur control.
 /// </summary>
 public sealed class OverlayVisualRenderer : IDisposable
 {
@@ -49,7 +47,7 @@ public sealed class OverlayVisualRenderer : IDisposable
 
     private ContainerVisual? _islandMotionVisual;
 
-    // Shaped live HostBackdrop glass layer
+    // Shaped live HostBackdrop / ColorBrush glass layer
     private ContainerVisual? _glassClipContainer;
     private InsetClip? _glassBottomClip;
     private SpriteVisual? _glassBackdropVisual;
@@ -58,9 +56,10 @@ public sealed class OverlayVisualRenderer : IDisposable
     private CompositionEffectsInterop.LiquidGlassBrushBundle? _glassBrushBundle;
     private uint _activeGlassTintArgb;
     private bool _activeTransparencyAllowed = true;
+    private bool _activeGlassBlurEnabled = true;
     private float _activeBlurSigmaPx;
 
-    // Chrome rim + grounding shade + contact shadow + transport bar layer
+    // Chrome rim + grounding shade + contact/floating shadow + transport bar layer
     private SpriteVisual? _chromeVisual;
     private CompositionDrawingSurface? _chromeSurface;
     private CompositionSurfaceBrush? _chromeBrush;
@@ -73,7 +72,9 @@ public sealed class OverlayVisualRenderer : IDisposable
     private CompositionDrawingSurface? _coverSurface;
     private CompositionSurfaceBrush? _coverBrush;
     private int _coverSurfSize;
-    private string? _cachedCoverHash;
+    private float _coverSurfRadiusPx;
+    private string? _cachedCoverToken;
+    private string? _lastRenderedCoverHash;
     private bool _coverSurfaceDirty = true;
     private CoverArtPaletteExtractor.DecodedArtworkResult? _decodedCover;
     private uint? _extractedCoverAccentArgb;
@@ -128,11 +129,14 @@ public sealed class OverlayVisualRenderer : IDisposable
     private float _smoothedPanOffsetPx;
     private double _lastRenderFrameMs;
     private bool _hasInitializedDimensions;
+    private IslandDockMode _lastRenderedDockMode = IslandDockMode.Bottom;
     private bool _isMotionSettling;
 
     public bool IsInitialized => _compositor is not null && _windowTarget is not null;
     public bool HasLiveHostBackdrop => _glassBrushBundle?.HasLiveHostBackdrop ?? false;
     public string? LastBackdropDiagnostic => _glassBrushBundle?.DiagnosticError;
+    public string? LastRenderedCoverHash => _lastRenderedCoverHash;
+    public uint ActiveSpectrumColorArgb => _activeSpectrumColorArgb;
     public MeasuredLyricLine? CurrentMeasuredLine => _cachedMeasuredLine;
     public bool IsMotionSettling => _isMotionSettling;
     public float CurrentSmoothedWidthPx => _hasInitializedDimensions ? _smoothedIslandWidthPx : 0f;
@@ -156,12 +160,18 @@ public sealed class OverlayVisualRenderer : IDisposable
         uint UnsungArgb,
         uint SecondaryArgb,
         bool WordShine,
+        int ScrimBucket,
         int SurfaceOriginXPx);
 
     private readonly record struct ChromeCacheKey(
         int WidthPx,
         int HeightPx,
+        IslandDockMode DockMode,
         GlassShape Shape,
+        VerticalGrowthAnchor VerticalAnchor,
+        bool IsFloatingUnlocked,
+        bool GlassBlurEnabled,
+        byte GlassTintAlpha,
         bool IsExpanded,
         int RimBoostMilli,
         string TrackTitle,
@@ -203,7 +213,7 @@ public sealed class OverlayVisualRenderer : IDisposable
         _rootVisual.Clip = _rootClip;
         _windowTarget.Root = _rootVisual;
 
-        // Bezel reflection line (MicroGapPill Candidate B at Y = CH - 1)
+        // Bezel reflection line (MicroGapPill Candidate B at bottom Y = CH - 1 or top Y = 0)
         _bezelReflectionVisual = _compositor.CreateSpriteVisual();
         _bezelReflectionVisual.IsVisible = false;
         _rootVisual.Children.InsertAtTop(_bezelReflectionVisual);
@@ -224,7 +234,7 @@ public sealed class OverlayVisualRenderer : IDisposable
         _glassClipContainer.Children.InsertAtTop(_glassBackdropVisual);
         _islandMotionVisual.Children.InsertAtTop(_glassClipContainer);
 
-        // Chrome surface (hairline rim + bottom grounding shade + contact shadow + transport header)
+        // Chrome surface (hairline rim + grounding shade + contact/floating shadow + transport header)
         _chromeVisual = _compositor.CreateSpriteVisual();
         _islandMotionVisual.Children.InsertAtTop(_chromeVisual);
 
@@ -315,7 +325,15 @@ public sealed class OverlayVisualRenderer : IDisposable
         string fontFamily = ResolveFontFamily(app.FontFamily);
         int clampedWeight = Math.Clamp(app.FontWeight, 300, 700);
 
-        int padPx = 6; // Room for 3px Gaussian glyph scrim and soft word shine
+        // Foreground lyric glyphs NEVER lose opacity when glass opacity is lowered; gently reinforce the 3px dark scrim
+        // on ultra-clear (<35% alpha) or unblurred transparent backdrops so lyrics stay crisp even over bright white windows!
+        byte glassAlpha = (byte)(app.GlassTintArgb >> 24);
+        int scrimBucket = glassAlpha >= 90 && app.GlassBlurEnabled
+            ? 30
+            : (!app.GlassBlurEnabled && glassAlpha < 50 ? 46 : 38);
+        float scrimAlpha = scrimBucket / 100.0f;
+
+        int padPx = 6;
         int maxHwWidth = Math.Clamp((int)_offscreenDc.MaximumBitmapSize, 4096, 16384);
 
         var probeKey = new LyricSurfaceCacheKey(
@@ -328,6 +346,7 @@ public sealed class OverlayVisualRenderer : IDisposable
             UnsungArgb: app.UnsungTextArgb,
             SecondaryArgb: app.SecondaryTextArgb,
             WordShine: app.KaraokeWordShine,
+            ScrimBucket: scrimBucket,
             SurfaceOriginXPx: _lineSurfOriginXPx);
 
         if (_cachedMeasuredLine is not null
@@ -371,7 +390,6 @@ public sealed class OverlayVisualRenderer : IDisposable
             lineSel.SecondaryText,
             lineSel.Line?.Syllables);
 
-        // Preserve full measured.PrimaryWidthPx; slide a hardware-bounded surface window when an ultra-long line exceeds maxHwWidth
         int rawTotalW = (int)Math.Ceiling(measured.PrimaryWidthPx) + padPx * 2;
         int surfW = Math.Clamp(rawTotalW, 16, maxHwWidth);
         int surfH = Math.Clamp((int)Math.Ceiling(measured.PrimaryHeightPx) + padPx * 2, 16, 256);
@@ -395,7 +413,6 @@ public sealed class OverlayVisualRenderer : IDisposable
 
         var key = probeKey with { SurfaceOriginXPx = desiredOriginX };
 
-        // If text/font/colors/tile match a repeated chorus line and only LyricLine syllable timings changed, skip D2D redraw!
         if (_cachedMeasuredLine is not null && key == _cachedLyricKey && _unsungLineSurface is not null && _sungLineSurface is not null)
         {
             _lineSurfOriginXPx = desiredOriginX;
@@ -415,7 +432,6 @@ public sealed class OverlayVisualRenderer : IDisposable
 
         float drawOffsetX = padPx - desiredOriginX;
 
-        // Build temporary offscreen alpha glyph bitmap for 3px scrim & word shine blur
         var targetProps = new BitmapProperties1(
             new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
             96f,
@@ -427,7 +443,7 @@ public sealed class OverlayVisualRenderer : IDisposable
         _offscreenDc.BeginDraw();
         _offscreenDc.Clear(new Color4(0f, 0f, 0f, 0f));
         ConfigureGrayscaleText(_offscreenDc);
-        using (ID2D1SolidColorBrush blackScrimBrush = _offscreenDc.CreateSolidColorBrush(new Color4(0f, 0f, 0f, 0.30f)))
+        using (ID2D1SolidColorBrush blackScrimBrush = _offscreenDc.CreateSolidColorBrush(new Color4(0f, 0f, 0f, scrimAlpha)))
         {
             _offscreenDc.DrawTextLayout(new Vector2(drawOffsetX, padPx), primaryLayout, blackScrimBrush, DrawTextOptions.None);
         }
@@ -481,7 +497,6 @@ public sealed class OverlayVisualRenderer : IDisposable
             shineSourceBmp?.Dispose();
         }
 
-        // Optional Secondary Line Surface (when TwoLines = true & not hidden)
         if (!string.IsNullOrWhiteSpace(measured.SecondaryText))
         {
             int secW = Math.Clamp((int)Math.Ceiling(measured.SecondaryWidthPx) + padPx * 2, 16, 4096);
@@ -499,7 +514,7 @@ public sealed class OverlayVisualRenderer : IDisposable
             CompositionEffectsInterop.DrawOnSurface(_secondaryLineSurface!, secW, secH, (dc, _) =>
             {
                 ConfigureGrayscaleText(dc);
-                using ID2D1SolidColorBrush scrim = dc.CreateSolidColorBrush(new Color4(0f, 0f, 0f, 0.25f));
+                using ID2D1SolidColorBrush scrim = dc.CreateSolidColorBrush(new Color4(0f, 0f, 0f, Math.Max(0.25f, scrimAlpha * 0.82f)));
                 dc.DrawTextLayout(new Vector2(padPx, padPx + 1f), secLayout, scrim, DrawTextOptions.None);
                 using ID2D1SolidColorBrush secBrush = dc.CreateSolidColorBrush(secColor);
                 dc.DrawTextLayout(new Vector2(padPx, padPx), secLayout, secBrush, DrawTextOptions.None);
@@ -532,7 +547,8 @@ public sealed class OverlayVisualRenderer : IDisposable
         TransportButtonKind hoveredButton,
         TransportButtonKind pressedButton,
         double nowMs,
-        bool isVisible)
+        bool isVisible,
+        bool snapImmediately = false)
     {
         if (_compositor is null || _rootVisual is null || _islandMotionVisual is null)
         {
@@ -552,8 +568,11 @@ public sealed class OverlayVisualRenderer : IDisposable
         AppearanceSettings app = scene.Settings.Appearance;
         IslandBoxPx targetBox = layout.IslandCanvasPx;
 
+        bool dockModeChanged = _hasInitializedDimensions && _lastRenderedDockMode != layout.DockMode;
+        _lastRenderedDockMode = layout.DockMode;
+
         // Frame-rate-independent 240Hz QPC exponential spring interpolation on width/height & horizontal pan
-        if (!_hasInitializedDimensions)
+        if (!_hasInitializedDimensions || snapImmediately || dockModeChanged)
         {
             _smoothedIslandWidthPx = targetBox.Width;
             _smoothedIslandHeightPx = targetBox.Height;
@@ -582,47 +601,77 @@ public sealed class OverlayVisualRenderer : IDisposable
 
         float animW = Math.Max(64f, _smoothedIslandWidthPx);
         float animH = Math.Max(20f, _smoothedIslandHeightPx);
-        float animLeft = targetBox.CenterX - animW * 0.5f;
-        float animTop = targetBox.Bottom - animH;
+
+        // Anchor-locked spring expansion: Left grows rightward, Right grows leftward, Center grows symmetrically;
+        // Top expands downward, Bottom expands upward!
+        float animLeft = layout.HorizontalAnchor switch
+        {
+            HorizontalGrowthAnchor.Left => targetBox.Left,
+            HorizontalGrowthAnchor.Right => targetBox.Right - animW,
+            _ => targetBox.CenterX - animW * 0.5f
+        };
+
+        float animTop = layout.VerticalAnchor == VerticalGrowthAnchor.Top
+            ? targetBox.Top
+            : targetBox.Bottom - animH;
+
+        float pivotX = layout.HorizontalAnchor switch
+        {
+            HorizontalGrowthAnchor.Left => 0f,
+            HorizontalGrowthAnchor.Right => animW,
+            _ => animW * 0.5f
+        };
+        float pivotY = layout.VerticalAnchor == VerticalGrowthAnchor.Top ? 0f : animH;
 
         // Pause dim factor (8s paused -> 55% opacity for WOLED protection)
         float dimFactor = scene.DimmedPaused ? 0.55f : 1.0f;
         float effectiveOpacity = Math.Clamp(vanishSample.Opacity * dimFactor, 0f, 1f);
 
-        // Position IslandMotionVisual in canvas coordinates
         _islandMotionVisual.Size = new Vector2(animW, animH);
         _islandMotionVisual.Offset = new Vector3(animLeft, animTop + vanishSample.TranslateYPx, 0f);
-        _islandMotionVisual.CenterPoint = new Vector3(animW * 0.5f, animH, 0f); // BottomCenter pivot
+        _islandMotionVisual.CenterPoint = new Vector3(pivotX, pivotY, 0f);
         _islandMotionVisual.Scale = new Vector3(vanishSample.Scale, vanishSample.Scale, 1f);
         _islandMotionVisual.Opacity = effectiveOpacity;
 
         // 1. Update Live Liquid Glass Backdrop & Antialiased Geometric Clip
         uint desiredTint = IslandGeometryMath.ResolveEffectiveGlassTintArgb(app);
         bool transparencyAllowed = scene.Environment.TransparencyEffectsAllowed;
-        EnsureGlassBackdropBrush(desiredTint, transparencyAllowed, (float)(IslandGeometryMath.GlassBlurSigmaDip * layout.DpiScale));
+        EnsureGlassBackdropBrush(
+            desiredTint,
+            transparencyAllowed,
+            app.GlassBlurEnabled,
+            (float)(IslandGeometryMath.GlassBlurSigmaDip * layout.DpiScale));
 
         _glassClipContainer!.Size = new Vector2(animW, animH);
         _glassBackdropVisual!.Size = new Vector2(animW, animH);
 
-        if (app.Shape == GlassShape.FlushBottomTab)
+        if (targetBox.HasOpenBottomRim)
         {
-            // Flush-bottom trick: extend rounded-rect clip below animH so bottom corners fall outside _glassBottomClip,
-            // leaving top corners antialiased at R_top (15/17 DIP) and bottom corners strictly 90-degree R_bottom = 0!
+            // FlushBottomTab: push bottom rounded corners below _glassBottomClip [0..animH] -> sharp 90° bottom!
             float rt = Math.Min(targetBox.TopRadiusPx, Math.Min(animH, animW * 0.5f));
             _glassRoundedGeom!.Offset = Vector2.Zero;
             _glassRoundedGeom.Size = new Vector2(animW, animH + rt * 2f + 4f);
             _glassRoundedGeom.CornerRadius = new Vector2(rt, rt);
         }
+        else if (targetBox.HasOpenTopRim)
+        {
+            // FlushTopTab: push top rounded corners above _glassBottomClip [0..animH] -> sharp 90° top & rounded bottom rb!
+            float rb = Math.Min(targetBox.BottomRadiusPx, Math.Min(animH, animW * 0.5f));
+            float extra = rb * 2f + 4f;
+            _glassRoundedGeom!.Offset = new Vector2(0f, -extra);
+            _glassRoundedGeom.Size = new Vector2(animW, animH + extra);
+            _glassRoundedGeom.CornerRadius = new Vector2(rb, rb);
+        }
         else
         {
-            // MicroGapPill: full 4-corner capsule / 16 DIP expanded rounded rect
-            float r = Math.Min(targetBox.TopRadiusPx, Math.Min(animH * 0.5f, animW * 0.5f));
+            // MicroGapPill / Floating Pill: full 4-corner capsule / 16 DIP expanded rounded rect
+            float r = Math.Min(Math.Max(targetBox.TopRadiusPx, targetBox.BottomRadiusPx), Math.Min(animH * 0.5f, animW * 0.5f));
             _glassRoundedGeom!.Offset = Vector2.Zero;
             _glassRoundedGeom.Size = new Vector2(animW, animH);
             _glassRoundedGeom.CornerRadius = new Vector2(r, r);
         }
 
-        // 2. Update Chrome Surface (3-edge / full hairline + 10 DIP grounding shade + transport controls)
+        // 2. Update Chrome Surface (3-edge / full / unlocked-dashed hairline + grounding shade + transport controls)
         int settledW = (int)Math.Round(targetBox.Width);
         int settledH = (int)Math.Round(targetBox.Height);
         UpdateChromeAndBezelSurfaces(
@@ -635,7 +684,7 @@ public sealed class OverlayVisualRenderer : IDisposable
             pressedButton,
             effectiveOpacity);
 
-        // 3. Update Cover Art Squircle
+        // 3. Update Cover Art Squircle (instant repaint on IdentityHash change!)
         UpdateCoverArtVisual(scene.Media.Cover, layout, animLeft, animTop);
 
         // 4. Update 240Hz 3-Slice Karaoke Lyric Visuals
@@ -645,13 +694,18 @@ public sealed class OverlayVisualRenderer : IDisposable
         UpdateSpectrumVisuals(scene, layout, latestSpectrum, nowMs, animLeft, animTop);
     }
 
-    private void EnsureGlassBackdropBrush(uint smokyTintArgb, bool transparencyAllowed, float blurSigmaPx)
+    private void EnsureGlassBackdropBrush(
+        uint smokyTintArgb,
+        bool transparencyAllowed,
+        bool glassBlurEnabled,
+        float blurSigmaPx)
     {
         if (_compositor is null || _glassBackdropVisual is null) return;
 
         if (_glassBrushBundle is not null
             && _activeGlassTintArgb == smokyTintArgb
             && _activeTransparencyAllowed == transparencyAllowed
+            && _activeGlassBlurEnabled == glassBlurEnabled
             && MathF.Abs(_activeBlurSigmaPx - blurSigmaPx) < 0.05f)
         {
             return;
@@ -664,10 +718,12 @@ public sealed class OverlayVisualRenderer : IDisposable
             smokyTintArgb,
             transparencyAllowed,
             blurSigmaPx,
-            IslandGeometryMath.GlassSaturation);
+            IslandGeometryMath.GlassSaturation,
+            glassBlurEnabled);
         _glassBackdropVisual.Brush = _glassBrushBundle.Brush;
         _activeGlassTintArgb = smokyTintArgb;
         _activeTransparencyAllowed = transparencyAllowed;
+        _activeGlassBlurEnabled = glassBlurEnabled;
         _activeBlurSigmaPx = blurSigmaPx;
     }
 
@@ -684,14 +740,25 @@ public sealed class OverlayVisualRenderer : IDisposable
         if (_compositor is null || _compGraphics is null || _d2dFactory is null || _dwriteFactory is null) return;
 
         AppearanceSettings app = scene.Settings.Appearance;
+        IslandBoxPx targetBox = layout.IslandCanvasPx;
+        bool isPill = !targetBox.HasOpenBottomRim && !targetBox.HasOpenTopRim;
+        int padShadow = layout.DockMode == IslandDockMode.Floating ? 8 : (isPill ? 6 : 2);
+        byte tintAlpha = (byte)(app.GlassTintArgb >> 24);
+        bool invisibleBackdrop = !app.GlassBlurEnabled && tintAlpha == 0 && !layout.IsFloatingUnlocked && !layout.IsExpanded;
+
         string title = scene.Media.Track?.Title ?? string.Empty;
         string artist = scene.Media.Track?.PrimaryArtist ?? string.Empty;
-        int bezelW = layout.IslandCanvasPx.BezelReflectionWidthPx;
+        int bezelW = targetBox.BezelReflectionWidthPx;
 
         var key = new ChromeCacheKey(
             WidthPx: widthPx,
             HeightPx: heightPx,
+            DockMode: layout.DockMode,
             Shape: app.Shape,
+            VerticalAnchor: layout.VerticalAnchor,
+            IsFloatingUnlocked: layout.IsFloatingUnlocked,
+            GlassBlurEnabled: app.GlassBlurEnabled,
+            GlassTintAlpha: tintAlpha,
             IsExpanded: layout.IsExpanded,
             RimBoostMilli: (int)Math.Round(rimBoost * 1000f),
             TrackTitle: layout.IsExpanded ? title : string.Empty,
@@ -703,7 +770,6 @@ public sealed class OverlayVisualRenderer : IDisposable
 
         if (key != _cachedChromeKey || _chromeSurface is null)
         {
-            int padShadow = app.Shape == GlassShape.MicroGapPill ? 6 : 2;
             int surfW = Math.Max(32, widthPx + padShadow * 2);
             int surfH = Math.Max(24, heightPx + padShadow * 2);
 
@@ -727,20 +793,24 @@ public sealed class OverlayVisualRenderer : IDisposable
 
             if (_chromeNineGridBrush is not null)
             {
-                if (layout.IsExpanded)
+                if (layout.IsExpanded || layout.IsFloatingUnlocked)
                 {
-                    // Expanded transport bar carries typography/icons; keep 1:1 non-sliced
+                    // Expanded transport bar & unlocked dashed rim stay 1:1 non-sliced
                     _chromeNineGridBrush.SetInsets(0f, 0f, 0f, 0f);
                 }
                 else
                 {
-                    // Preserve 1.0px vertical side hairlines and circular R_top corners during 240Hz width morphs
-                    float maxR = Math.Max(layout.IslandCanvasPx.TopRadiusPx, layout.IslandCanvasPx.BottomRadiusPx);
+                    float maxR = Math.Max(targetBox.TopRadiusPx, targetBox.BottomRadiusPx);
+                    float topFeature = targetBox.GroundingShadeAtTop
+                        ? Math.Max(targetBox.TopRadiusPx, targetBox.GroundingShadeHeightPx)
+                        : targetBox.TopRadiusPx;
+                    float botFeature = !targetBox.GroundingShadeAtTop
+                        ? Math.Max(targetBox.BottomRadiusPx, targetBox.GroundingShadeHeightPx)
+                        : targetBox.BottomRadiusPx;
+
                     float insetX = MathF.Min(surfW * 0.45f, MathF.Ceiling(maxR + padShadow + 2f));
-                    float insetTop = MathF.Min(surfH * 0.45f, MathF.Ceiling(layout.IslandCanvasPx.TopRadiusPx + padShadow + 1f));
-                    float insetBottom = MathF.Min(
-                        surfH * 0.45f,
-                        MathF.Ceiling(Math.Max(layout.IslandCanvasPx.BottomRadiusPx, layout.IslandCanvasPx.GroundingShadeHeightPx) + padShadow + 1f));
+                    float insetTop = MathF.Min(surfH * 0.45f, MathF.Ceiling(topFeature + padShadow + 1f));
+                    float insetBottom = MathF.Min(surfH * 0.45f, MathF.Ceiling(botFeature + padShadow + 1f));
                     _chromeNineGridBrush.SetInsets(insetX, insetTop, insetX, insetBottom);
                 }
             }
@@ -749,19 +819,15 @@ public sealed class OverlayVisualRenderer : IDisposable
                 Left: padShadow,
                 Top: padShadow,
                 Right: padShadow + widthPx,
-                Bottom: padShadow + (app.Shape == GlassShape.FlushBottomTab ? heightPx + padShadow : heightPx),
-                TopRadiusPx: layout.IslandCanvasPx.TopRadiusPx,
-                BottomRadiusPx: layout.IslandCanvasPx.BottomRadiusPx,
-                HasOpenBottomRim: layout.IslandCanvasPx.HasOpenBottomRim,
-                GroundingShadeHeightPx: layout.IslandCanvasPx.GroundingShadeHeightPx,
+                Bottom: padShadow + heightPx,
+                TopRadiusPx: targetBox.TopRadiusPx,
+                BottomRadiusPx: targetBox.BottomRadiusPx,
+                HasOpenBottomRim: targetBox.HasOpenBottomRim,
+                GroundingShadeHeightPx: targetBox.GroundingShadeHeightPx,
                 BezelReflectionWidthPx: bezelW,
-                BezelReflectionY: 0f);
-
-            // Adjust FlushBottomTab local bottom so it aligns exactly with IslandMotionVisual bottom
-            if (app.Shape == GlassShape.FlushBottomTab)
-            {
-                localBox = localBox with { Bottom = padShadow + heightPx };
-            }
+                BezelReflectionY: 0f,
+                HasOpenTopRim: targetBox.HasOpenTopRim,
+                GroundingShadeAtTop: targetBox.GroundingShadeAtTop);
 
             CompositionEffectsInterop.DrawOnSurface(_chromeSurface, surfW, surfH, (dc, _) =>
             {
@@ -771,17 +837,34 @@ public sealed class OverlayVisualRenderer : IDisposable
                 using ID2D1PathGeometry fillGeom = Direct2DGeometryBuilder.CreateFillGeometry(_d2dFactory, in localBox);
                 using ID2D1PathGeometry rimGeom = Direct2DGeometryBuilder.CreateHairlineStrokeGeometry(_d2dFactory, in localBox);
 
-                // Subtle downward contact shadow on MicroGapPill (Candidate B), punching out pill interior so glass tint stays pure
-                if (app.Shape == GlassShape.MicroGapPill)
+                float backdropPresence = app.GlassBlurEnabled
+                    ? 1.0f
+                    : Math.Clamp(tintAlpha / 110f, layout.IsFloatingUnlocked ? 0.45f : 0.0f, 1.0f);
+
+                // Soft contact / floating shadow on capsule silhouettes, punching out interior so glass tint stays 100% pure
+                if (isPill && !invisibleBackdrop && backdropPresence > 0.05f)
                 {
-                    var shadowRect = new RoundedRectangle
+                    float rad = Math.Max(localBox.TopRadiusPx, localBox.BottomRadiusPx);
+                    if (layout.DockMode == IslandDockMode.Floating)
+                    {
+                        var outerShadow = new RoundedRectangle
+                        {
+                            Rect = new Rect(localBox.Left - 1.5f, localBox.Top + 2.5f, localBox.Width + 3f, localBox.Height + 2f),
+                            RadiusX = rad + 1.5f,
+                            RadiusY = rad + 1.5f
+                        };
+                        using ID2D1SolidColorBrush outerBrush = dc.CreateSolidColorBrush(new Color4(0f, 0f, 0f, 0.22f * backdropPresence));
+                        dc.FillRoundedRectangle(outerShadow, outerBrush);
+                    }
+
+                    var contactShadow = new RoundedRectangle
                     {
                         Rect = new Rect(localBox.Left + 1f, localBox.Top + 2f, localBox.Width - 2f, localBox.Height),
-                        RadiusX = localBox.TopRadiusPx,
-                        RadiusY = localBox.TopRadiusPx
+                        RadiusX = rad,
+                        RadiusY = rad
                     };
-                    using ID2D1SolidColorBrush shadowBrush = dc.CreateSolidColorBrush(new Color4(0f, 0f, 0f, 0.34f));
-                    dc.FillRoundedRectangle(shadowRect, shadowBrush);
+                    using ID2D1SolidColorBrush shadowBrush = dc.CreateSolidColorBrush(new Color4(0f, 0f, 0f, 0.32f * backdropPresence));
+                    dc.FillRoundedRectangle(contactShadow, shadowBrush);
 
                     PrimitiveBlend prevBlend = dc.PrimitiveBlend;
                     dc.PrimitiveBlend = PrimitiveBlend.Copy;
@@ -796,7 +879,7 @@ public sealed class OverlayVisualRenderer : IDisposable
                     }
                 }
 
-                // Subtle luminance veil + top glass sheen + 10 DIP inner bottom grounding shade (Candidate A)
+                // Specular body sheen + inner bezel grounding shade + optional Ctrl+Hover transport controls
                 using ID2D1Layer glassMaskLayer = dc.CreateLayer(null);
                 var glassLayerParams = new LayerParameters1
                 {
@@ -810,49 +893,95 @@ public sealed class OverlayVisualRenderer : IDisposable
                 dc.PushLayer(ref glassLayerParams, glassMaskLayer);
                 try
                 {
-                    // Top 40% specular body sheen
-                    float sheenH = Math.Max(6f, localBox.Height * 0.42f);
-                    using ID2D1GradientStopCollection sheenStops = dc.CreateGradientStopCollection(new[]
+                    if (!invisibleBackdrop && backdropPresence > 0.05f)
                     {
-                        new GradientStop { Position = 0.0f, Color = new Color4(1f, 1f, 1f, 0.055f) },
-                        new GradientStop { Position = 1.0f, Color = new Color4(1f, 1f, 1f, 0.0f) }
-                    });
-                    using ID2D1LinearGradientBrush sheenBrush = dc.CreateLinearGradientBrush(
-                        new LinearGradientBrushProperties
-                        {
-                            StartPoint = new Vector2(localBox.CenterX, localBox.Top),
-                            EndPoint = new Vector2(localBox.CenterX, localBox.Top + sheenH)
-                        },
-                        sheenStops);
-                    dc.FillRectangle(new Rect(localBox.Left, localBox.Top, localBox.Width, sheenH), sheenBrush);
+                        float sheenAlpha = 0.055f * backdropPresence;
+                        float sheenH = Math.Max(6f, localBox.Height * 0.42f);
 
-                    // FlushBottomTab 10 DIP bottom inner grounding shade into #000000 bezel
-                    if (localBox.GroundingShadeHeightPx > 0.5f)
-                    {
-                        float shadeTop = localBox.Bottom - localBox.GroundingShadeHeightPx;
-                        using ID2D1GradientStopCollection shadeStops = dc.CreateGradientStopCollection(new[]
+                        if (localBox.HasOpenTopRim)
                         {
-                            new GradientStop { Position = 0.0f, Color = new Color4(0f, 0f, 0f, 0.0f) },
-                            new GradientStop { Position = 1.0f, Color = new Color4(0f, 0f, 0f, 0.26f) }
-                        });
-                        using ID2D1LinearGradientBrush shadeBrush = dc.CreateLinearGradientBrush(
-                            new LinearGradientBrushProperties
+                            // FlushTopTab: subtle lower belly sheen
+                            float sheenTop = localBox.Bottom - sheenH;
+                            using ID2D1GradientStopCollection sheenStops = dc.CreateGradientStopCollection(new[]
                             {
-                                StartPoint = new Vector2(localBox.CenterX, shadeTop),
-                                EndPoint = new Vector2(localBox.CenterX, localBox.Bottom)
-                            },
-                            shadeStops);
-                        dc.FillRectangle(new Rect(localBox.Left, shadeTop, localBox.Width, localBox.GroundingShadeHeightPx), shadeBrush);
+                                new GradientStop { Position = 0.0f, Color = new Color4(1f, 1f, 1f, 0.0f) },
+                                new GradientStop { Position = 1.0f, Color = new Color4(1f, 1f, 1f, sheenAlpha * 0.82f) }
+                            });
+                            using ID2D1LinearGradientBrush sheenBrush = dc.CreateLinearGradientBrush(
+                                new LinearGradientBrushProperties
+                                {
+                                    StartPoint = new Vector2(localBox.CenterX, sheenTop),
+                                    EndPoint = new Vector2(localBox.CenterX, localBox.Bottom)
+                                },
+                                sheenStops);
+                            dc.FillRectangle(new Rect(localBox.Left, sheenTop, localBox.Width, sheenH), sheenBrush);
+                        }
+                        else
+                        {
+                            // Top 42% specular body sheen
+                            using ID2D1GradientStopCollection sheenStops = dc.CreateGradientStopCollection(new[]
+                            {
+                                new GradientStop { Position = 0.0f, Color = new Color4(1f, 1f, 1f, sheenAlpha) },
+                                new GradientStop { Position = 1.0f, Color = new Color4(1f, 1f, 1f, 0.0f) }
+                            });
+                            using ID2D1LinearGradientBrush sheenBrush = dc.CreateLinearGradientBrush(
+                                new LinearGradientBrushProperties
+                                {
+                                    StartPoint = new Vector2(localBox.CenterX, localBox.Top),
+                                    EndPoint = new Vector2(localBox.CenterX, localBox.Top + sheenH)
+                                },
+                                sheenStops);
+                            dc.FillRectangle(new Rect(localBox.Left, localBox.Top, localBox.Width, sheenH), sheenBrush);
+                        }
+
+                        // 10 DIP inner bezel grounding shade (top bezel for FlushTopTab, bottom bezel for FlushBottomTab)
+                        if (localBox.GroundingShadeHeightPx > 0.5f)
+                        {
+                            float shadeAlpha = 0.26f * backdropPresence;
+                            if (localBox.GroundingShadeAtTop)
+                            {
+                                float shadeBottom = localBox.Top + localBox.GroundingShadeHeightPx;
+                                using ID2D1GradientStopCollection shadeStops = dc.CreateGradientStopCollection(new[]
+                                {
+                                    new GradientStop { Position = 0.0f, Color = new Color4(0f, 0f, 0f, shadeAlpha) },
+                                    new GradientStop { Position = 1.0f, Color = new Color4(0f, 0f, 0f, 0.0f) }
+                                });
+                                using ID2D1LinearGradientBrush shadeBrush = dc.CreateLinearGradientBrush(
+                                    new LinearGradientBrushProperties
+                                    {
+                                        StartPoint = new Vector2(localBox.CenterX, localBox.Top),
+                                        EndPoint = new Vector2(localBox.CenterX, shadeBottom)
+                                    },
+                                    shadeStops);
+                                dc.FillRectangle(new Rect(localBox.Left, localBox.Top, localBox.Width, localBox.GroundingShadeHeightPx), shadeBrush);
+                            }
+                            else
+                            {
+                                float shadeTop = localBox.Bottom - localBox.GroundingShadeHeightPx;
+                                using ID2D1GradientStopCollection shadeStops = dc.CreateGradientStopCollection(new[]
+                                {
+                                    new GradientStop { Position = 0.0f, Color = new Color4(0f, 0f, 0f, 0.0f) },
+                                    new GradientStop { Position = 1.0f, Color = new Color4(0f, 0f, 0f, shadeAlpha) }
+                                });
+                                using ID2D1LinearGradientBrush shadeBrush = dc.CreateLinearGradientBrush(
+                                    new LinearGradientBrushProperties
+                                    {
+                                        StartPoint = new Vector2(localBox.CenterX, shadeTop),
+                                        EndPoint = new Vector2(localBox.CenterX, localBox.Bottom)
+                                    },
+                                    shadeStops);
+                                dc.FillRectangle(new Rect(localBox.Left, shadeTop, localBox.Width, localBox.GroundingShadeHeightPx), shadeBrush);
+                            }
+                        }
                     }
 
-                    // Expanded Upward Transport Bar (Track/Artist + Previous / PlayPause / Next ONLY!)
                     if (layout.IsExpanded)
                     {
                         DrawTransportBarInLocalSpace(
                             dc,
                             layout,
-                            padShadow - layout.IslandCanvasPx.Left,
-                            padShadow - layout.IslandCanvasPx.Top,
+                            padShadow - targetBox.Left,
+                            padShadow - targetBox.Top,
                             title,
                             artist,
                             scene.Media.Clock.State,
@@ -865,12 +994,16 @@ public sealed class OverlayVisualRenderer : IDisposable
                     dc.PopLayer();
                 }
 
-                // 0.5px-inset 1.0 physical-px specular hairline
-                if (localBox.HasOpenBottomRim)
+                // 0.5px-inset 1.0 physical-px specular hairline rim (0.08..0.15 white, or luminous dashed cue when unlocked floating!)
+                float baseRimAlpha = IslandGeometryMath.ComputeHairlineRimAlpha(
+                    app,
+                    isFloatingUnlocked: layout.IsFloatingUnlocked,
+                    isFlushBezel: !isPill);
+
+                if (localBox.HasOpenBottomRim && baseRimAlpha > 0.002f)
                 {
-                    // FlushBottomTab: open 3-edge hairline tapering 0.15 -> 0.11 -> 0.00 at Y = 1440 (border-bottom: 0)
-                    float topAlpha = Math.Clamp(0.15f * rimBoost, 0f, 0.32f);
-                    float midAlpha = Math.Clamp(0.11f * rimBoost, 0f, 0.24f);
+                    float topAlpha = Math.Clamp(baseRimAlpha * rimBoost, 0f, 0.32f);
+                    float midAlpha = Math.Clamp(baseRimAlpha * 0.73f * rimBoost, 0f, 0.24f);
                     using ID2D1GradientStopCollection rimStops = dc.CreateGradientStopCollection(new[]
                     {
                         new GradientStop { Position = 0.0f, Color = new Color4(1f, 1f, 1f, topAlpha) },
@@ -887,10 +1020,50 @@ public sealed class OverlayVisualRenderer : IDisposable
                         rimStops);
                     dc.DrawGeometry(rimGeom, rimGrad, strokeWidth: 1.0f);
                 }
-                else
+                else if (localBox.HasOpenTopRim && baseRimAlpha > 0.002f)
                 {
-                    // MicroGapPill: full 1.0px rgba(255,255,255,0.13) perimeter rim
-                    float pillAlpha = Math.Clamp(0.13f * rimBoost, 0f, 0.28f);
+                    // Mirrored FlushTopTab: open 3-edge hairline tapering from bottom curve to 0.00 at rcMonitor.top (border-top: 0)
+                    float botAlpha = Math.Clamp(baseRimAlpha * rimBoost, 0f, 0.32f);
+                    float midAlpha = Math.Clamp(baseRimAlpha * 0.73f * rimBoost, 0f, 0.24f);
+                    using ID2D1GradientStopCollection rimStops = dc.CreateGradientStopCollection(new[]
+                    {
+                        new GradientStop { Position = 0.0f, Color = new Color4(1f, 1f, 1f, 0.0f) },
+                        new GradientStop { Position = 0.18f, Color = new Color4(1f, 1f, 1f, midAlpha * 0.75f) },
+                        new GradientStop { Position = 0.65f, Color = new Color4(1f, 1f, 1f, midAlpha) },
+                        new GradientStop { Position = 1.0f, Color = new Color4(1f, 1f, 1f, botAlpha) }
+                    });
+                    using ID2D1LinearGradientBrush rimGrad = dc.CreateLinearGradientBrush(
+                        new LinearGradientBrushProperties
+                        {
+                            StartPoint = new Vector2(localBox.CenterX, localBox.Top),
+                            EndPoint = new Vector2(localBox.CenterX, localBox.Bottom)
+                        },
+                        rimStops);
+                    dc.DrawGeometry(rimGeom, rimGrad, strokeWidth: 1.0f);
+                }
+                else if (layout.IsFloatingUnlocked)
+                {
+                    // Unlocked Floating Pill cue: subtle continuous base rim + luminous 1px dashed perimeter!
+                    using (ID2D1SolidColorBrush baseRim = dc.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.12f)))
+                    {
+                        dc.DrawGeometry(rimGeom, baseRim, strokeWidth: 1.0f);
+                    }
+
+                    var strokeProps = new StrokeStyleProperties
+                    {
+                        StartCap = CapStyle.Round,
+                        EndCap = CapStyle.Round,
+                        DashCap = CapStyle.Round,
+                        DashStyle = DashStyle.Custom
+                    };
+                    using ID2D1StrokeStyle dashedStyle = _d2dFactory.CreateStrokeStyle(strokeProps, new[] { 5.0f, 4.0f });
+                    float unlockedAlpha = Math.Clamp(baseRimAlpha * rimBoost, 0.22f, 0.45f);
+                    using ID2D1SolidColorBrush dashBrush = dc.CreateSolidColorBrush(new Color4(0.95f, 0.96f, 0.98f, unlockedAlpha));
+                    dc.DrawGeometry(rimGeom, dashBrush, strokeWidth: 1.0f, dashedStyle);
+                }
+                else if (baseRimAlpha > 0.002f)
+                {
+                    float pillAlpha = Math.Clamp(baseRimAlpha * rimBoost, 0f, 0.30f);
                     using ID2D1SolidColorBrush rimBrush = dc.CreateSolidColorBrush(new Color4(1f, 1f, 1f, pillAlpha));
                     dc.DrawGeometry(rimGeom, rimBrush, strokeWidth: 1.0f);
                 }
@@ -899,8 +1072,8 @@ public sealed class OverlayVisualRenderer : IDisposable
             _chromeVisual!.Offset = new Vector3(-padShadow, -padShadow, 0f);
             _chromeVisual.Size = new Vector2(surfW, surfH);
 
-            // Optional 1px ambient bezel reflection line at Y = 1440 (MicroGapPill Candidate B, 0.62 * W)
-            if (app.Shape == GlassShape.MicroGapPill && bezelW > 8)
+            // Optional 1px ambient bezel reflection line (Bottom or Top MicroGapPill, 0.62 * W)
+            if (layout.DockMode != IslandDockMode.Floating && app.Shape == GlassShape.MicroGapPill && bezelW > 8 && !invisibleBackdrop)
             {
                 if (_bezelReflectionSurface is null)
                 {
@@ -926,30 +1099,32 @@ public sealed class OverlayVisualRenderer : IDisposable
                     using ID2D1LinearGradientBrush reflBrush = dc.CreateLinearGradientBrush(
                         new LinearGradientBrushProperties
                         {
-                            StartPoint = new Vector2(0f, 1.5f),
-                            EndPoint = new Vector2(bezelW, 1.5f)
+                            StartPoint = new Vector2(0f, 0.5f),
+                            EndPoint = new Vector2(bezelW, 0.5f)
                         },
                         reflStops);
-                    dc.DrawLine(new Vector2(0f, 1.5f), new Vector2(bezelW, 1.5f), reflBrush, strokeWidth: 1.0f);
+                    dc.DrawLine(new Vector2(0f, 0.5f), new Vector2(bezelW, 0.5f), reflBrush, strokeWidth: 1.0f);
                 });
             }
 
             _cachedChromeKey = key;
         }
 
-        // Positionchrome & bezel reflection visual
-        int pad = app.Shape == GlassShape.MicroGapPill ? 6 : 2;
-        _chromeVisual!.Size = new Vector2(_islandMotionVisual!.Size.X + pad * 2, _islandMotionVisual.Size.Y + pad * 2);
+        _chromeVisual!.Offset = new Vector3(-padShadow, -padShadow, 0f);
+        _chromeVisual.Size = new Vector2(_islandMotionVisual!.Size.X + padShadow * 2, _islandMotionVisual.Size.Y + padShadow * 2);
 
         if (_bezelReflectionVisual is not null)
         {
-            if (app.Shape == GlassShape.MicroGapPill && bezelW > 8)
+            if (layout.DockMode != IslandDockMode.Floating && app.Shape == GlassShape.MicroGapPill && bezelW > 8 && !invisibleBackdrop)
             {
+                float reflTopY = layout.DockMode == IslandDockMode.Top
+                    ? 0f
+                    : layout.CanvasScreenPx.Height - 1f;
                 _bezelReflectionVisual.IsVisible = true;
                 _bezelReflectionVisual.Size = new Vector2(bezelW, 2f);
                 _bezelReflectionVisual.Offset = new Vector3(
-                    layout.IslandCanvasPx.CenterX - bezelW * 0.5f,
-                    layout.CanvasScreenPx.Height - 2f,
+                    targetBox.CenterX - bezelW * 0.5f,
+                    reflTopY,
                     0f);
                 _bezelReflectionVisual.Opacity = islandOpacity;
             }
@@ -974,7 +1149,7 @@ public sealed class OverlayVisualRenderer : IDisposable
         TransportBarLayoutPx bar = layout.TransportBar;
         double s = layout.DpiScale;
 
-        // 1px rgba(255,255,255,0.08) horizontal divider between upward transport bar and lyric row
+        // 1px rgba(255,255,255,0.08) horizontal divider between transport bar and lyric row
         float divY = bar.DividerYCanvasPx + dy;
         using (ID2D1SolidColorBrush divBrush = dc.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.08f)))
         {
@@ -985,7 +1160,6 @@ public sealed class OverlayVisualRenderer : IDisposable
                 strokeWidth: 1.0f);
         }
 
-        // Track Title & Artist on the left (clean single-line jewel typography, zero clutter)
         RectPx textBox = bar.TitleArtistBoundsCanvasPx;
         if (textBox.Width > 20 && !string.IsNullOrWhiteSpace(title))
         {
@@ -1024,7 +1198,6 @@ public sealed class OverlayVisualRenderer : IDisposable
             }
         }
 
-        // Jewel-like vector Previous / PlayPause / Next controls ONLY
         DrawTransportButton(dc, bar.PreviousButtonCanvasPx, dx, dy, TransportButtonKind.Previous, playState, hoveredButton, pressedButton, s);
         DrawTransportButton(dc, bar.PlayPauseButtonCanvasPx, dx, dy, TransportButtonKind.PlayPause, playState, hoveredButton, pressedButton, s);
         DrawTransportButton(dc, bar.NextButtonCanvasPx, dx, dy, TransportButtonKind.Next, playState, hoveredButton, pressedButton, s);
@@ -1061,7 +1234,6 @@ public sealed class OverlayVisualRenderer : IDisposable
             dc.FillRoundedRectangle(new RoundedRectangle { Rect = new Rect(x, y, w, h), RadiusX = r, RadiusY = r }, hoverBg);
         }
 
-        // WinShun tactile press scale (0.86x on press)
         float iconScale = isPressed ? 0.86f : 1.0f;
         float unit = (float)(4.6 * dpiScale) * iconScale;
         using ID2D1SolidColorBrush iconBrush = dc.CreateSolidColorBrush(new Color4(0.95f, 0.95f, 0.96f, isHovered ? 0.98f : 0.88f));
@@ -1133,6 +1305,23 @@ public sealed class OverlayVisualRenderer : IDisposable
         dc.FillGeometry(tri, brush);
     }
 
+    private static string BuildCoverCacheToken(ArtworkPayload? cover)
+    {
+        if (cover is null)
+        {
+            return "<none>";
+        }
+        if (!string.IsNullOrEmpty(cover.IdentityHash))
+        {
+            return $"{cover.IdentityHash}|{cover.SuggestedAccentArgb?.ToString("X8") ?? "-"}";
+        }
+        if (cover.EncodedBytes is { Length: > 0 } b)
+        {
+            return $"bytes:{b.Length}:{b[0]}:{b[b.Length / 2]}:{b[^1]}|{cover.SuggestedAccentArgb?.ToString("X8") ?? "-"}";
+        }
+        return "<empty>";
+    }
+
     private unsafe void UpdateCoverArtVisual(
         ArtworkPayload? cover,
         IslandLayoutMetrics layout,
@@ -1144,10 +1333,10 @@ public sealed class OverlayVisualRenderer : IDisposable
             return;
         }
 
-        string identity = cover?.IdentityHash ?? string.Empty;
-        if (identity != _cachedCoverHash)
+        string token = BuildCoverCacheToken(cover);
+        if (!string.Equals(token, _cachedCoverToken, StringComparison.Ordinal))
         {
-            _cachedCoverHash = identity;
+            _cachedCoverToken = token;
             _decodedCover = CoverArtPaletteExtractor.TryDecodeThumbnailAndPalette(_wicFactory, cover, targetSizePx: 64);
             _extractedCoverAccentArgb = _decodedCover?.SpectrumAccentArgb ?? cover?.SuggestedAccentArgb;
             _coverSurfaceDirty = true;
@@ -1162,8 +1351,9 @@ public sealed class OverlayVisualRenderer : IDisposable
 
         _coverVisual.IsVisible = true;
         int sizePx = Math.Max(16, coverBox.Width);
+        float r = Math.Clamp(layout.CoverArtRadiusPx, 2f, sizePx * 0.45f);
 
-        if (_coverSurface is null || _coverSurfSize != sizePx || _coverSurfaceDirty)
+        if (_coverSurface is null || _coverSurfSize != sizePx || MathF.Abs(_coverSurfRadiusPx - r) > 0.05f || _coverSurfaceDirty)
         {
             if (_coverSurface is null)
             {
@@ -1177,9 +1367,10 @@ public sealed class OverlayVisualRenderer : IDisposable
                 CompositionEffectsInterop.ResizeDrawingSurface(_coverSurface, sizePx, sizePx);
                 _coverSurfSize = sizePx;
             }
+            _coverSurfRadiusPx = r;
             _coverSurfaceDirty = false;
+            _lastRenderedCoverHash = cover?.IdentityHash;
 
-            float r = Math.Clamp(layout.CoverArtRadiusPx, 2f, sizePx * 0.45f);
             CompositionEffectsInterop.DrawOnSurface(_coverSurface, sizePx, sizePx, (dc, _) =>
             {
                 dc.AntialiasMode = AntialiasMode.PerPrimitive;
@@ -1214,7 +1405,6 @@ public sealed class OverlayVisualRenderer : IDisposable
                     }
                     else
                     {
-                        // Restrained dark glass vinyl placeholder when player sends no cover bytes
                         using ID2D1SolidColorBrush bg = dc.CreateSolidColorBrush(new Color4(0.16f, 0.16f, 0.20f, 0.85f));
                         dc.FillRectangle(new Rect(0f, 0f, sizePx, sizePx), bg);
                         using ID2D1SolidColorBrush disc = dc.CreateSolidColorBrush(new Color4(0.88f, 0.88f, 0.92f, 0.35f));
@@ -1226,7 +1416,6 @@ public sealed class OverlayVisualRenderer : IDisposable
                     dc.PopLayer();
                 }
 
-                // 1px rgba(255,255,255,0.16) cover squircle border
                 using ID2D1SolidColorBrush ringBrush = dc.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.16f));
                 dc.DrawRoundedRectangle(
                     new RoundedRectangle { Rect = new Rect(0.5f, 0.5f, sizePx - 1f, sizePx - 1f), RadiusX = Math.Max(1f, r - 0.5f), RadiusY = Math.Max(1f, r - 0.5f) },
@@ -1265,14 +1454,13 @@ public sealed class OverlayVisualRenderer : IDisposable
         float surfW = _lineSurfW;
         float surfH = _lineSurfH;
 
-        // Center horizontally inside viewport when shorter than viewport; pan smoothly (with sliding tile origin) when overflowing
         float baseX = (measured.PrimaryWidthPx < vp.Width
             ? (float)Math.Floor((vp.Width - measured.PrimaryWidthPx) * 0.5f) - padPx
             : -panOffsetPx - padPx) + _lineSurfOriginXPx;
 
         float primaryTopY = layout.IsTwoLine && _secondaryLineSurface is not null
             ? (float)Math.Floor((vp.Height - (measured.PrimaryHeightPx + measured.SecondaryHeightPx + 2f)) * 0.5f) - padPx
-            : (float)Math.Floor((vp.Height - measured.PrimaryHeightPx) * 0.5f) - 1f - padPx; // -1px optical bias
+            : (float)Math.Floor((vp.Height - measured.PrimaryHeightPx) * 0.5f) - 1f - padPx;
 
         _lyricPanContainer.Offset = new Vector3(baseX, primaryTopY, 0f);
         _lyricPanContainer.Size = new Vector2(surfW, surfH);
@@ -1284,7 +1472,6 @@ public sealed class OverlayVisualRenderer : IDisposable
         _activeSungVisual!.Size = surfSize;
         _futureUnsungVisual!.Size = surfSize;
 
-        // Convert text-space X coordinates into sliding tile surface coordinates (+padPx - _lineSurfOriginXPx)
         float shiftX = padPx - _lineSurfOriginXPx;
         float pastRight = sweep.PastSungRightPx <= 0.01f ? 0f : Math.Clamp(sweep.PastSungRightPx + shiftX, 0f, surfW);
         float wordLeft = sweep.ActiveWordLeftPx <= 0.01f ? 0f : Math.Clamp(sweep.ActiveWordLeftPx + shiftX, 0f, surfW);
@@ -1293,12 +1480,10 @@ public sealed class OverlayVisualRenderer : IDisposable
             ? surfW
             : Math.Clamp(sweep.ActiveWordRightPx + shiftX, wordSweep, surfW);
 
-        // Slice 1: [0 .. wordLeft] Past sung syllables (stationary Y = 0)
         _pastSungVisual.IsVisible = pastRight > 0.2f;
         _pastSungClip!.LeftInset = 0f;
         _pastSungClip.RightInset = Math.Max(0f, surfW - pastRight);
 
-        // Slice 2: [wordLeft .. wordRight] Active floating word (-1.0 DIP micro-float!)
         bool hasActiveSlice = (wordRight - wordLeft) > 0.2f;
         _activeWordContainer.IsVisible = hasActiveSlice;
         if (hasActiveSlice)
@@ -1312,12 +1497,10 @@ public sealed class OverlayVisualRenderer : IDisposable
             _activeUnsungClip.RightInset = Math.Max(0f, surfW - wordRight);
         }
 
-        // Slice 3: [wordRight .. surfW] Future unsung syllables (stationary Y = 0)
         _futureUnsungVisual.IsVisible = (surfW - wordRight) > 0.2f;
         _futureUnsungClip!.LeftInset = wordRight;
         _futureUnsungClip.RightInset = 0f;
 
-        // Optional secondary line (Translation / Romanization / Next line)
         if (layout.IsTwoLine && !string.IsNullOrWhiteSpace(measured.SecondaryText) && _secondaryLineSurface is not null)
         {
             _secondaryLineVisual!.IsVisible = true;
@@ -1342,18 +1525,7 @@ public sealed class OverlayVisualRenderer : IDisposable
     {
         if (_spectrumContainer is null || _spectrumBarBrush is null) return;
 
-        RectPx specBox = layout.SpectrumCanvasPx;
         AppearanceSettings app = scene.Settings.Appearance;
-        if (!app.ShowSpectrum || specBox.Width <= 0 || specBox.Height <= 0)
-        {
-            _spectrumContainer.IsVisible = false;
-            return;
-        }
-
-        _spectrumContainer.IsVisible = true;
-        _spectrumContainer.Offset = new Vector3(specBox.Left - islandLeftCanvas, specBox.Top - islandTopCanvas, 0f);
-        _spectrumContainer.Size = new Vector2(specBox.Width, specBox.Height);
-
         uint targetArgb = CoverArtPaletteExtractor.ResolveSpectrumColorArgb(app, _extractedCoverAccentArgb);
         if (targetArgb != _activeSpectrumColorArgb)
         {
@@ -1365,6 +1537,17 @@ public sealed class OverlayVisualRenderer : IDisposable
             _spectrumBarBrush.Color = Windows.UI.Color.FromArgb(a, r, g, b);
         }
 
+        RectPx specBox = layout.SpectrumCanvasPx;
+        if (!app.ShowSpectrum || specBox.Width <= 0 || specBox.Height <= 0)
+        {
+            _spectrumContainer.IsVisible = false;
+            return;
+        }
+
+        _spectrumContainer.IsVisible = true;
+        _spectrumContainer.Offset = new Vector3(specBox.Left - islandLeftCanvas, specBox.Top - islandTopCanvas, 0f);
+        _spectrumContainer.Size = new Vector2(specBox.Width, specBox.Height);
+
         int count = Math.Clamp(app.SpectrumBands, 3, 5);
         bool isPlaying = scene.Media.Clock.State == PlayState.Playing;
         Span<float> targetBands = stackalloc float[5];
@@ -1372,14 +1555,12 @@ public sealed class OverlayVisualRenderer : IDisposable
         {
             if (count == 3)
             {
-                // Center-symmetric 3-bar permutation: [B1, B0, B2]
                 targetBands[0] = Math.Clamp(frame.B1, 0f, 1f);
                 targetBands[1] = Math.Clamp(frame.B0, 0f, 1f);
                 targetBands[2] = Math.Clamp(frame.B2, 0f, 1f);
             }
             else if (count == 4)
             {
-                // Center-symmetric 4-bar permutation: [B2, B0, B1, B3]
                 targetBands[0] = Math.Clamp(frame.B2, 0f, 1f);
                 targetBands[1] = Math.Clamp(frame.B0, 0f, 1f);
                 targetBands[2] = Math.Clamp(frame.B1, 0f, 1f);
@@ -1387,7 +1568,6 @@ public sealed class OverlayVisualRenderer : IDisposable
             }
             else
             {
-                // Center-symmetric 5-bar permutation: [B3, B1, B0, B2, B4]
                 targetBands[0] = Math.Clamp(frame.B3, 0f, 1f);
                 targetBands[1] = Math.Clamp(frame.B1, 0f, 1f);
                 targetBands[2] = Math.Clamp(frame.B0, 0f, 1f);
@@ -1398,8 +1578,8 @@ public sealed class OverlayVisualRenderer : IDisposable
 
         float dtMs = _lastSpectrumTickMs <= 0.0 ? 4.167f : (float)Math.Clamp(nowMs - _lastSpectrumTickMs, 0.5, 100.0);
         _lastSpectrumTickMs = nowMs;
-        float attackAlpha = 1.0f - MathF.Exp(-dtMs / 20.0f);   // 20ms fast attack
-        float releaseAlpha = 1.0f - MathF.Exp(-dtMs / 150.0f); // 150ms smooth release
+        float attackAlpha = 1.0f - MathF.Exp(-dtMs / 20.0f);
+        float releaseAlpha = 1.0f - MathF.Exp(-dtMs / 150.0f);
         double u = layout.UserScale;
         double s = layout.DpiScale;
         int barW = Math.Max(2, IslandGeometryMath.SnapPx(2.0 * Math.Max(0.85, u), s));
@@ -1427,7 +1607,7 @@ public sealed class OverlayVisualRenderer : IDisposable
 
             float h = minBarH + (maxBarH - minBarH) * cur;
             float x = i * (barW + barGap);
-            float y = (specBox.Height - h) * 0.5f; // Center-symmetric origin!
+            float y = (specBox.Height - h) * 0.5f;
 
             bar.Offset = new Vector3(x, y, 0f);
             bar.Size = new Vector2(barW, h);
@@ -1487,7 +1667,6 @@ public sealed class OverlayVisualRenderer : IDisposable
 
     private void ConfigureGrayscaleText(ID2D1DeviceContext dc)
     {
-        // Strictly enforce D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE for 4-subpixel RWBG WOLED crispness
         dc.TextAntialiasMode = Vortice.Direct2D1.TextAntialiasMode.Grayscale;
         if (_woledGrayscaleParams is not null)
         {
@@ -1658,6 +1837,7 @@ public sealed class OverlayVisualRenderer : IDisposable
         _lastSpectrumTickMs = 0.0;
         _activeSpectrumColorArgb = 0;
         _activeGlassTintArgb = 0;
+        _activeGlassBlurEnabled = true;
         _activeBlurSigmaPx = 0f;
         _lineSurfOriginXPx = 0;
         _cachedMeasuredLine = null;
@@ -1665,7 +1845,9 @@ public sealed class OverlayVisualRenderer : IDisposable
         _cachedLyricKey = default;
         _cachedChromeKey = default;
         _coverSurfSize = 0;
-        _cachedCoverHash = null;
+        _coverSurfRadiusPx = 0f;
+        _cachedCoverToken = null;
+        _lastRenderedCoverHash = null;
         _coverSurfaceDirty = true;
         _decodedCover = null;
         _extractedCoverAccentArgb = null;
