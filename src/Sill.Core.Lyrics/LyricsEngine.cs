@@ -20,12 +20,14 @@ namespace Sill.Core.Lyrics;
 /// <list type="number">
 /// <item>Manual source override binding</item>
 /// <item>Local sidecar &amp; search-folder inspection (<c>.yrc</c>, <c>.qrc</c>, <c>.krc</c>, <c>.ttml</c>, <c>.lrc</c>)</item>
-/// <item><c>&lt; 5ms</c> SQLite WAL cache (<c>cache.db</c>)</item>
-/// <item>Staggered parallel online race (<c>NetEase</c> t=0ms, <c>QQMusic</c> t=120ms, <c>Kugou</c> t=240ms, <c>LRCLIB</c> t=300ms) with <c>FlClash</c> <c>4.0s</c> timeout &amp; <c>1x</c> TLS EOF retry</item>
+/// <item><c>&lt; 5ms</c> SQLite WAL cache (<c>cache.db</c>, schema v3)</item>
+/// <item>Staggered parallel online race (<c>NetEase</c> t=0ms, <c>QQMusic</c> t=120ms, <c>Kugou</c> t=240ms, <c>LRCLIB</c> t=300ms) with cross-provider catalog duration/alias learning, <c>FlClash</c> <c>4.0s</c> timeout &amp; <c>1x</c> TLS EOF retry</item>
 /// </list>
 /// </summary>
 public sealed class LyricsEngine : ILyricsEngine
 {
+    public const long CatalogDurationConflictToleranceMs = 12_000;
+
     private static readonly string[] WordFirstExtensions = { ".yrc", ".qrc", ".krc", ".ttml", ".lrc" };
     private static readonly string[] LineFirstExtensions = { ".lrc", ".ttml", ".yrc", ".qrc", ".krc" };
 
@@ -168,17 +170,28 @@ public sealed class LyricsEngine : ILyricsEngine
             return Array.Empty<LyricCandidate>();
         }
 
-        Task<IReadOnlyList<LyricCandidate>>[] searchTasks = activeProviders
-            .Select(p => SafeSearchProviderAsync(p, track, query, timeoutMs, cancel))
+        var context = new CatalogSearchContext(track);
+
+        Task<IReadOnlyList<ProviderCandidateDetail>>[] searchTasks = activeProviders
+            .Select(p => SafeSearchProviderDetailedAsync(p, track, query, context, timeoutMs, cancel))
             .ToArray();
 
-        IReadOnlyList<LyricCandidate>[] results = await Task.WhenAll(searchTasks).ConfigureAwait(false);
+        IReadOnlyList<ProviderCandidateDetail>[] results = await Task.WhenAll(searchTasks).ConfigureAwait(false);
+
+        bool instrumentalRequested = TrackMatcher.IsInstrumentalRequested(track);
+        long? authoritativeDurationMs = context.AuthoritativeDurationMs;
+        bool hasEnrichment = context.HasAnyEnrichment;
 
         var combined = new List<LyricCandidate>();
-        foreach (IReadOnlyList<LyricCandidate> batch in results)
+        foreach (IReadOnlyList<ProviderCandidateDetail> batch in results)
         {
-            foreach (LyricCandidate c in batch)
+            foreach (ProviderCandidateDetail rawDetail in batch)
             {
+                ProviderCandidateDetail reevaluated = hasEnrichment
+                    ? rawDetail.Reevaluate(context)
+                    : rawDetail;
+
+                LyricCandidate c = reevaluated.Candidate;
                 combined.Add(settings.PreferSimplifiedChinese
                     ? c with
                     {
@@ -190,7 +203,18 @@ public sealed class LyricsEngine : ILyricsEngine
             }
         }
 
-        combined.Sort((a, b) => CompareCandidates(a.Sync, a.MatchScore, a.Source.Provider, b.Sync, b.MatchScore, b.Source.Provider, settings));
+        combined.Sort((a, b) => CompareCandidates(
+            a.Sync,
+            a.MatchScore,
+            a.Source.Provider,
+            a.DurationMs,
+            b.Sync,
+            b.MatchScore,
+            b.Source.Provider,
+            b.DurationMs,
+            authoritativeDurationMs,
+            settings,
+            instrumentalRequested));
         return combined;
     }
 
@@ -230,6 +254,21 @@ public sealed class LyricsEngine : ILyricsEngine
 
         int timeoutMs = ClampTimeout(settings.ProviderTimeoutMs);
         int minDelay = enabled.Min(p => GetCanonicalStaggerDelayMs(p.Provider));
+        bool hasNetEaseProvider = enabled.Any(p => p.Provider == LyricProvider.NetEase);
+        bool hasCatalogSeedProvider = enabled.Any(p => p.Provider is LyricProvider.NetEase or LyricProvider.QQMusic);
+        bool instrumentalRequested = TrackMatcher.IsInstrumentalRequested(track);
+        bool shortRequested = TrackMatcher.RequestsShortTrack(track.Title);
+
+        var context = new CatalogSearchContext(track);
+        if (!hasNetEaseProvider || track.DurationMs is > 0)
+        {
+            context.SignalNetEasePrimaryCompleted();
+        }
+
+        if (!hasCatalogSeedProvider || track.DurationMs is > 0)
+        {
+            context.SignalCatalogProviderCompleted();
+        }
 
         using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         raceCts.CancelAfter(timeoutMs + 350);
@@ -238,7 +277,15 @@ public sealed class LyricsEngine : ILyricsEngine
         foreach (ILyricProviderClient client in enabled)
         {
             int staggerMs = Math.Max(0, GetCanonicalStaggerDelayMs(client.Provider) - minDelay);
-            runningTasks.Add(RunSingleProviderCandidateAsync(client, track, settings, staggerMs, timeoutMs, raceCts.Token));
+            runningTasks.Add(RunSingleProviderCandidateAsync(
+                client,
+                track,
+                context,
+                hasNetEaseProvider,
+                hasCatalogSeedProvider,
+                staggerMs,
+                timeoutMs,
+                raceCts.Token));
         }
 
         var collected = new List<ProviderRaceEntry>(enabled.Count);
@@ -258,15 +305,42 @@ public sealed class LyricsEngine : ILyricsEngine
                 continue;
             }
 
-            if (entry.Document is not null)
+            if (entry.Document is not null && entry.Detail is not null)
             {
+                long? authDur = context.AuthoritativeDurationMs;
+                if (context.HasAnyEnrichment)
+                {
+                    ProviderCandidateDetail refreshed = entry.Detail.Reevaluate(context);
+                    entry = entry with
+                    {
+                        Detail = refreshed,
+                        MatchScore = refreshed.Candidate.MatchScore
+                    };
+                }
+
                 collected.Add(entry);
 
-                // Early-exit optimization: if a fast provider delivered a high-confidence syllable-synced (or instrumental)
-                // match, cancel remaining staggered/in-flight providers immediately.
-                bool satisfiesSyncPreference = !settings.PreferWordSynced ||
-                                               entry.Document.Sync is SyncLevel.SyllableSynced or SyncLevel.Instrumental;
-                if (satisfiesSyncPreference && entry.MatchScore >= TrackMatcher.HighConfidenceScore)
+                // Early-exit optimization: only fast-return when a provider delivered a verified full-length
+                // official studio match (or matches known DurationMs) satisfying sync preference AND strictly
+                // beating/tying all already-collected entries under the 0.05 margin & duration-conflict rules!
+                bool satisfiesSyncPreference = !settings.PreferWordSynced
+                    ? (instrumentalRequested || entry.Document.Sync != SyncLevel.Instrumental)
+                    : (entry.Document.Sync == SyncLevel.SyllableSynced ||
+                       (instrumentalRequested && entry.Document.Sync == SyncLevel.Instrumental));
+
+                long? candDur = entry.Detail.Candidate.DurationMs ?? entry.Document.InferredDurationMs;
+                bool durationVerified = track.DurationMs is > 0
+                    ? (candDur is > 0 && Math.Abs(candDur.Value - track.DurationMs.Value) <= CatalogDurationConflictToleranceMs)
+                    : (shortRequested ||
+                       (entry.Detail.HasOfficialAlbum &&
+                        candDur is >= TrackMatcher.AuthoritativeStudioMinDurationMs &&
+                        (!authDur.HasValue || Math.Abs(candDur.Value - authDur.Value) <= CatalogDurationConflictToleranceMs)));
+
+                if (satisfiesSyncPreference &&
+                    durationVerified &&
+                    entry.MatchScore >= TrackMatcher.HighConfidenceScore &&
+                    IsAcceptableAutoCandidate(track, entry.Detail, authDur) &&
+                    BeatsOrTiesAllCollectedEntries(entry, collected, context, settings, instrumentalRequested))
                 {
                     await raceCts.CancelAsync().ConfigureAwait(false);
                     if (runningTasks.Count > 0)
@@ -293,27 +367,165 @@ public sealed class LyricsEngine : ILyricsEngine
             return (null, 0.0, "NoMatchingLyricsFound");
         }
 
-        collected.Sort((a, b) => CompareCandidates(
+        // Re-evaluate all collected entries once cross-provider catalog duration & aliases are known!
+        long? finalAuthoritativeDurationMs = context.AuthoritativeDurationMs;
+        bool finalHasEnrichment = context.HasAnyEnrichment;
+        var validEntries = new List<ProviderRaceEntry>(collected.Count);
+
+        foreach (ProviderRaceEntry rawEntry in collected)
+        {
+            ProviderCandidateDetail updatedDetail = finalHasEnrichment
+                ? rawEntry.Detail!.Reevaluate(context)
+                : rawEntry.Detail!;
+
+            if (!IsAcceptableAutoCandidate(track, updatedDetail, finalAuthoritativeDurationMs))
+            {
+                continue;
+            }
+
+            validEntries.Add(rawEntry with
+            {
+                Detail = updatedDetail,
+                MatchScore = updatedDetail.Candidate.MatchScore
+            });
+        }
+
+        if (validEntries.Count == 0)
+        {
+            return (null, 0.0, "NoMatchingLyricsFound");
+        }
+
+        // If any valid entry agrees with the authoritative catalog duration (within 12s), strictly purge conflicting (> 12s) clips!
+        if (finalAuthoritativeDurationMs is > 0)
+        {
+            bool anyDurationAligned = validEntries.Any(e =>
+            {
+                long? d = e.Detail!.Candidate.DurationMs ?? e.Document!.InferredDurationMs;
+                return !d.HasValue || Math.Abs(d.Value - finalAuthoritativeDurationMs.Value) <= CatalogDurationConflictToleranceMs;
+            });
+
+            if (anyDurationAligned)
+            {
+                validEntries.RemoveAll(e =>
+                {
+                    long? d = e.Detail!.Candidate.DurationMs ?? e.Document!.InferredDurationMs;
+                    return d is > 0 && Math.Abs(d.Value - finalAuthoritativeDurationMs.Value) > CatalogDurationConflictToleranceMs;
+                });
+            }
+        }
+
+        validEntries.Sort((a, b) => CompareCandidates(
             a.Document!.Sync,
             a.MatchScore,
             a.Provider,
+            a.Detail!.Candidate.DurationMs ?? a.Document.InferredDurationMs,
             b.Document!.Sync,
             b.MatchScore,
             b.Provider,
-            settings));
+            b.Detail!.Candidate.DurationMs ?? b.Document.InferredDurationMs,
+            finalAuthoritativeDurationMs,
+            settings,
+            instrumentalRequested));
 
-        ProviderRaceEntry best = collected[0];
-        return (best.Document, best.MatchScore, $"OnlineRace:{best.Provider}({best.MatchScore:0.00})");
+        ProviderRaceEntry best = validEntries[0];
+
+        // Post-sort pairwise duration sanity check when authoritative catalog duration was still null:
+        // if a SyllableSynced candidate beat a strictly higher-raw-score non-word candidate via the +0.05 bonus,
+        // ensure their durations do not conflict by > 12s (preventing unseeded short clips from hijacking higher-score full songs).
+        if (!finalAuthoritativeDurationMs.HasValue && settings.PreferWordSynced && best.Document!.Sync == SyncLevel.SyllableSynced)
+        {
+            long? bestDur = best.Detail!.Candidate.DurationMs ?? best.Document.InferredDurationMs;
+            if (bestDur is > 0)
+            {
+                ProviderRaceEntry conflictingHigherRaw = validEntries
+                    .Where(e => e.Document!.Sync != SyncLevel.SyllableSynced && e.MatchScore > best.MatchScore)
+                    .OrderByDescending(e => e.MatchScore)
+                    .FirstOrDefault(e =>
+                    {
+                        long? otherDur = e.Detail!.Candidate.DurationMs ?? e.Document!.InferredDurationMs;
+                        return otherDur is > 0 && Math.Abs(bestDur.Value - otherDur.Value) > CatalogDurationConflictToleranceMs;
+                    });
+
+                if (conflictingHigherRaw.Document is not null)
+                {
+                    best = conflictingHigherRaw;
+                }
+            }
+        }
+
+        return (best.Document!, best.MatchScore, $"OnlineRace:{best.Provider}({best.MatchScore:0.00})");
     }
 
-    private async Task<ProviderRaceEntry> RunSingleProviderCandidateAsync(
+    private static bool BeatsOrTiesAllCollectedEntries(
+        ProviderRaceEntry candidateEntry,
+        List<ProviderRaceEntry> collected,
+        CatalogSearchContext context,
+        LyricSettings settings,
+        bool instrumentalRequested)
+    {
+        if (candidateEntry.Document is null || candidateEntry.Detail is null)
+        {
+            return false;
+        }
+
+        LyricDocument candDoc = candidateEntry.Document;
+        ProviderCandidateDetail candDetail = candidateEntry.Detail;
+        long? authDur = context.AuthoritativeDurationMs;
+        bool hasEnrichment = context.HasAnyEnrichment;
+        long? candDur = candDetail.Candidate.DurationMs ?? candDoc.InferredDurationMs;
+
+        foreach (ProviderRaceEntry rawOther in collected)
+        {
+            if (rawOther.Document is null || rawOther.Detail is null || rawOther.Provider == candidateEntry.Provider)
+            {
+                continue;
+            }
+
+            ProviderCandidateDetail otherDetail = hasEnrichment ? rawOther.Detail.Reevaluate(context) : rawOther.Detail;
+            long? otherDur = otherDetail.Candidate.DurationMs ?? rawOther.Document.InferredDurationMs;
+
+            int cmp = CompareCandidates(
+                candDoc.Sync,
+                candidateEntry.MatchScore,
+                candidateEntry.Provider,
+                candDur,
+                rawOther.Document.Sync,
+                otherDetail.Candidate.MatchScore,
+                rawOther.Provider,
+                otherDur,
+                authDur,
+                settings,
+                instrumentalRequested);
+
+            if (cmp > 0)
+            {
+                return false;
+            }
+
+            if (!authDur.HasValue &&
+                otherDetail.Candidate.MatchScore > candidateEntry.MatchScore &&
+                candDur is > 0 &&
+                otherDur is > 0 &&
+                Math.Abs(candDur.Value - otherDur.Value) > CatalogDurationConflictToleranceMs)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static async Task<ProviderRaceEntry> RunSingleProviderCandidateAsync(
         ILyricProviderClient client,
         TrackMetadata track,
-        LyricSettings settings,
+        CatalogSearchContext context,
+        bool hasNetEaseProvider,
+        bool hasCatalogSeedProvider,
         int staggerDelayMs,
         int timeoutMs,
         CancellationToken raceToken)
     {
+        bool isCatalogProvider = client.Provider is LyricProvider.NetEase or LyricProvider.QQMusic;
         try
         {
             if (staggerDelayMs > 0)
@@ -321,59 +533,228 @@ public sealed class LyricsEngine : ILyricsEngine
                 await Task.Delay(staggerDelayMs, raceToken).ConfigureAwait(false);
             }
 
+            // Give t=0 NetEase a brief bounded head-start (<= 80ms after QQ's 120ms stagger) before QQ/Kugou/LRCLIB run when DurationMs is unknown,
+            // so NetEase's authoritative dt & tns aliases seed downstream queries while preserving NetEase -> QQ -> Kugou -> LRCLIB stagger priority.
+            if (client.Provider == LyricProvider.QQMusic &&
+                hasNetEaseProvider &&
+                track.DurationMs is null &&
+                context.InferredCatalogDurationMs is null)
+            {
+                int netEaseWaitMs = Math.Clamp(timeoutMs / 6, 40, 80);
+                await Task.WhenAny(context.NetEasePrimaryDoneTask, Task.Delay(netEaseWaitMs, raceToken)).ConfigureAwait(false);
+                raceToken.ThrowIfCancellationRequested();
+            }
+            else if (!isCatalogProvider &&
+                     hasCatalogSeedProvider &&
+                     track.DurationMs is null &&
+                     context.InferredCatalogDurationMs is null)
+            {
+                int seedWaitMs = Math.Clamp(timeoutMs / 4, 60, 180);
+                await Task.WhenAny(context.CatalogSeededTask, Task.Delay(seedWaitMs, raceToken)).ConfigureAwait(false);
+                raceToken.ThrowIfCancellationRequested();
+            }
+
             string primaryQuery = BuildDefaultSearchQuery(track);
-            IReadOnlyList<LyricCandidate> candidates = await client
-                .SearchAsync(track, primaryQuery, timeoutMs, raceToken)
+            IReadOnlyList<ProviderCandidateDetail> details = await client
+                .SearchDetailedAsync(track, primaryQuery, context, timeoutMs, raceToken)
                 .ConfigureAwait(false);
 
-            // Fallback query using bare title if initial full query returned nothing or weak matches (e.g. OST suffix).
+            if (client.Provider == LyricProvider.NetEase)
+            {
+                context.SignalNetEasePrimaryCompleted();
+            }
+
+            // Fallback 1: Bare title query if initial full query returned nothing or weak matches (e.g. OST suffix).
             string bareTitle = TrackMatcher.BareTitle(track.Title);
-            if ((candidates.Count == 0 || candidates[0].MatchScore < TrackMatcher.DefaultMinimumAcceptScore) &&
+            if ((details.Count == 0 || details[0].Candidate.MatchScore < TrackMatcher.HighConfidenceScore) &&
                 !string.IsNullOrWhiteSpace(bareTitle) &&
                 !string.Equals(bareTitle, track.Title.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 string bareQuery = track.Artists.Count > 0 ? $"{bareTitle} {track.Artists[0]}" : bareTitle;
-                IReadOnlyList<LyricCandidate> fallbackCandidates = await client
-                    .SearchAsync(track, bareQuery, timeoutMs, raceToken)
+                IReadOnlyList<ProviderCandidateDetail> fallbackDetails = await client
+                    .SearchDetailedAsync(track, bareQuery, context, timeoutMs, raceToken)
                     .ConfigureAwait(false);
 
-                if (fallbackCandidates.Count > 0 &&
-                    (candidates.Count == 0 || fallbackCandidates[0].MatchScore > candidates[0].MatchScore))
+                details = MergeAndRankProviderDetails(details, fallbackDetails, context);
+            }
+
+            // Fallback 2: Bilingual / translated title alias queries (e.g. "火花 RADWIMPS" <-> "スパークル (movie ver.) RADWIMPS")
+            IReadOnlyList<string> learnedAliases = context.GetTitleAliasesSnapshot();
+            if (learnedAliases.Count > 0 &&
+                (details.Count == 0 || details[0].Candidate.MatchScore < TrackMatcher.HighConfidenceScore))
+            {
+                string primaryArtist = track.Artists.Count > 0 ? track.Artists[0].Trim() : string.Empty;
+                foreach (string aliasTitle in learnedAliases.Take(2))
                 {
-                    candidates = fallbackCandidates;
+                    string aliasQuery = primaryArtist.Length > 0 ? $"{aliasTitle} {primaryArtist}" : aliasTitle;
+                    if (string.Equals(aliasQuery, primaryQuery, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    IReadOnlyList<ProviderCandidateDetail> aliasDetails = await client
+                        .SearchDetailedAsync(track, aliasQuery, context, timeoutMs, raceToken)
+                        .ConfigureAwait(false);
+
+                    details = MergeAndRankProviderDetails(details, aliasDetails, context);
+                    if (details.Count > 0 && details[0].Candidate.MatchScore >= TrackMatcher.HighConfidenceScore)
+                    {
+                        break;
+                    }
                 }
             }
 
-            foreach (LyricCandidate candidate in candidates.Take(3))
+            if (isCatalogProvider)
             {
-                if (candidate.MatchScore < TrackMatcher.DefaultMinimumAcceptScore)
+                context.SignalCatalogProviderCompleted();
+            }
+
+            long? authDurationMs = context.AuthoritativeDurationMs;
+            IReadOnlyList<ProviderCandidateDetail> orderedDetails = details;
+            if (context.HasAnyEnrichment && details.Count > 0)
+            {
+                var reenriched = new List<ProviderCandidateDetail>(details.Count);
+                for (int i = 0; i < details.Count; i++)
+                {
+                    reenriched.Add(details[i].Reevaluate(context));
+                }
+
+                reenriched.Sort((a, b) =>
+                {
+                    int cmp = b.Candidate.MatchScore.CompareTo(a.Candidate.MatchScore);
+                    if (cmp != 0) return cmp;
+                    cmp = b.HasVerifiedAlbumId.CompareTo(a.HasVerifiedAlbumId);
+                    if (cmp != 0) return cmp;
+                    return b.HasOfficialAlbum.CompareTo(a.HasOfficialAlbum);
+                });
+                orderedDetails = reenriched;
+            }
+
+            int attemptedFetches = 0;
+
+            foreach (ProviderCandidateDetail detail in orderedDetails)
+            {
+                if (detail.Candidate.MatchScore < TrackMatcher.DefaultMinimumAcceptScore)
+                {
+                    continue;
+                }
+
+                if (!IsAcceptableAutoCandidate(track, detail, authDurationMs))
+                {
+                    continue;
+                }
+
+                if (attemptedFetches >= 3)
                 {
                     break;
                 }
 
-                LyricDocument? doc = await client.FetchAsync(candidate.Source, timeoutMs, raceToken).ConfigureAwait(false);
-                if (doc is { Lines.Count: > 0 })
+                attemptedFetches++;
+                LyricDocument? doc = await client.FetchAsync(detail.Candidate.Source, timeoutMs, raceToken).ConfigureAwait(false);
+                if (doc is null || TrackMatcher.IsStubOrUnrequestedInstrumental(doc, track))
                 {
-                    if (candidate.DurationMs is > 0 &&
-                        (!doc.InferredDurationMs.HasValue || doc.InferredDurationMs.Value < candidate.DurationMs.Value))
-                    {
-                        doc = doc with { InferredDurationMs = candidate.DurationMs };
-                    }
-
-                    return new ProviderRaceEntry(client.Provider, doc, candidate.MatchScore);
+                    continue;
                 }
+
+                // Always prefer the authoritative catalog candidate DurationMs over raw trailing lyric-line sentinel timestamps
+                // (e.g. UGC KRC files with a 518s trailing credit/outro duration on a 266s studio song).
+                if (detail.Candidate.DurationMs is > 0)
+                {
+                    doc = doc with { InferredDurationMs = detail.Candidate.DurationMs };
+                }
+
+                return new ProviderRaceEntry(client.Provider, doc, detail.Candidate.MatchScore, detail);
             }
         }
         catch (OperationCanceledException) when (raceToken.IsCancellationRequested)
         {
-            return new ProviderRaceEntry(client.Provider, null, 0.0);
+            return new ProviderRaceEntry(client.Provider, null, 0.0, null);
         }
         catch (Exception)
         {
-            return new ProviderRaceEntry(client.Provider, null, 0.0);
+            return new ProviderRaceEntry(client.Provider, null, 0.0, null);
+        }
+        finally
+        {
+            if (isCatalogProvider)
+            {
+                context.SignalCatalogProviderCompleted();
+            }
         }
 
-        return new ProviderRaceEntry(client.Provider, null, 0.0);
+        return new ProviderRaceEntry(client.Provider, null, 0.0, null);
+    }
+
+    private static IReadOnlyList<ProviderCandidateDetail> MergeAndRankProviderDetails(
+        IReadOnlyList<ProviderCandidateDetail> first,
+        IReadOnlyList<ProviderCandidateDetail> second,
+        CatalogSearchContext context)
+    {
+        if (second.Count == 0)
+        {
+            return first;
+        }
+
+        var merged = new Dictionary<string, ProviderCandidateDetail>(StringComparer.Ordinal);
+        foreach (ProviderCandidateDetail d in first.Concat(second))
+        {
+            ProviderCandidateDetail refreshed = d.Reevaluate(context);
+            string id = refreshed.Candidate.Source.Id;
+            if (!merged.TryGetValue(id, out ProviderCandidateDetail? existing) ||
+                refreshed.Candidate.MatchScore > existing.Candidate.MatchScore)
+            {
+                merged[id] = refreshed;
+            }
+        }
+
+        var list = merged.Values.ToList();
+        list.Sort((a, b) => b.Candidate.MatchScore.CompareTo(a.Candidate.MatchScore));
+        return list;
+    }
+
+    private static bool IsAcceptableAutoCandidate(
+        TrackMetadata originalTrack,
+        ProviderCandidateDetail detail,
+        long? authoritativeDurationMs)
+    {
+        if (detail.Candidate.MatchScore < TrackMatcher.DefaultMinimumAcceptScore)
+        {
+            return false;
+        }
+
+        // Guard against wrong-artist songs/covers sharing the same title (e.g. "戴娆 - 爱情神话" vs "毛不易 - 爱情神话",
+        // or "沈幼楚 - 搁浅" vs "周杰伦 - 搁浅") when the playing track specifies artist(s).
+        if (originalTrack.Artists.Count > 0 && detail.AllArtists.Count > 0 && detail.Evaluation.ArtistScore < 0.45)
+        {
+            bool exactPlayerDurationAgree = originalTrack.DurationMs is > 0 &&
+                                            detail.Candidate.DurationMs is > 0 &&
+                                            Math.Abs(originalTrack.DurationMs.Value - detail.Candidate.DurationMs.Value) <= 2_500;
+            if (!exactPlayerDurationAgree)
+            {
+                return false;
+            }
+        }
+
+        // Reject suspiciously short snippets (< 85s) when user did not request a short cut — while allowing genuine
+        // < 85s official-album studio tracks (e.g. "Her Majesty" / album interludes) when no >= 85s catalog release exists!
+        if (!TrackMatcher.RequestsShortTrack(originalTrack.Title) &&
+            detail.Candidate.DurationMs is > 0 and < TrackMatcher.SuspiciousShortDurationThresholdMs &&
+            (originalTrack.DurationMs is null or >= TrackMatcher.SuspiciousShortDurationThresholdMs))
+        {
+            TrackMatcher.EditionFlags candEditions =
+                TrackMatcher.DetectEditions(detail.Candidate.Title) |
+                TrackMatcher.DetectEditions(detail.Candidate.Album) |
+                detail.ExtraEditions;
+
+            if (authoritativeDurationMs is >= TrackMatcher.SuspiciousShortDurationThresholdMs ||
+                candEditions.HasFlag(TrackMatcher.EditionFlags.ShortCut) ||
+                !detail.HasOfficialAlbum)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private async Task TryCacheSafeAsync(
@@ -396,16 +777,17 @@ public sealed class LyricsEngine : ILyricsEngine
         }
     }
 
-    private async Task<IReadOnlyList<LyricCandidate>> SafeSearchProviderAsync(
+    private static async Task<IReadOnlyList<ProviderCandidateDetail>> SafeSearchProviderDetailedAsync(
         ILyricProviderClient client,
         TrackMetadata track,
         string query,
+        CatalogSearchContext context,
         int timeoutMs,
         CancellationToken cancel)
     {
         try
         {
-            return await client.SearchAsync(track, query, timeoutMs, cancel).ConfigureAwait(false);
+            return await client.SearchDetailedAsync(track, query, context, timeoutMs, cancel).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {
@@ -413,7 +795,7 @@ public sealed class LyricsEngine : ILyricsEngine
         }
         catch (Exception)
         {
-            return Array.Empty<LyricCandidate>();
+            return Array.Empty<ProviderCandidateDetail>();
         }
     }
 
@@ -548,35 +930,105 @@ public sealed class LyricsEngine : ILyricsEngine
         return list;
     }
 
-    private static int CompareCandidates(
+    internal static int CompareCandidates(
         SyncLevel syncA,
         double scoreA,
         LyricProvider provA,
+        long? durA,
         SyncLevel syncB,
         double scoreB,
         LyricProvider provB,
-        LyricSettings settings)
+        long? durB,
+        long? authoritativeDurationMs,
+        LyricSettings settings,
+        bool instrumentalRequested = false)
     {
+        CandidateRankKey keyA = BuildCandidateRankKey(syncA, scoreA, provA, durA, authoritativeDurationMs, settings, instrumentalRequested);
+        CandidateRankKey keyB = BuildCandidateRankKey(syncB, scoreB, provB, durB, authoritativeDurationMs, settings, instrumentalRequested);
+        return keyA.CompareTo(keyB);
+    }
+
+    private static CandidateRankKey BuildCandidateRankKey(
+        SyncLevel sync,
+        double rawScore,
+        LyricProvider provider,
+        long? durationMs,
+        long? authoritativeDurationMs,
+        LyricSettings settings,
+        bool instrumentalRequested)
+    {
+        double cleanScore = double.IsNaN(rawScore) ? 0.0 : Math.Round(rawScore, 4);
+        int belowMinBarRank = cleanScore < TrackMatcher.DefaultMinimumAcceptScore ? 1 : 0;
+        int unrequestedInstRank = (!instrumentalRequested && sync == SyncLevel.Instrumental) ? 1 : 0;
+        int authDurationConflictRank = (authoritativeDurationMs is > 0 &&
+                                        durationMs is > 0 &&
+                                        Math.Abs(durationMs.Value - authoritativeDurationMs.Value) > CatalogDurationConflictToleranceMs)
+            ? 1
+            : 0;
+
+        double effectiveRankScore = cleanScore;
+        int syncPreferenceTier = 0;
+
         if (settings.PreferWordSynced)
         {
-            bool wordA = syncA == SyncLevel.SyllableSynced;
-            bool wordB = syncB == SyncLevel.SyllableSynced;
-            // Prefer word-synced when both candidates have strong match scores (within 0.14 margin).
-            if (wordA != wordB && Math.Abs(scoreA - scoreB) <= 0.14 && Math.Max(scoreA, scoreB) >= 0.72)
+            syncPreferenceTier = sync switch
             {
-                return wordA ? -1 : 1;
+                SyncLevel.SyllableSynced => 3,
+                SyncLevel.LineSynced => 2,
+                SyncLevel.Instrumental => 1,
+                _ => 0
+            };
+
+            // Strictly transitive unary encoding of:
+            // Prefer SyllableSynced over LineSynced iff syllableScore >= lineScore - 0.05 && syllableScore >= 0.88 && !authDurationConflict.
+            if (sync == SyncLevel.SyllableSynced && cleanScore >= 0.88 && authDurationConflictRank == 0)
+            {
+                effectiveRankScore = Math.Round(cleanScore + 0.05, 4);
             }
         }
 
-        int scoreCmp = scoreB.CompareTo(scoreA);
-        if (Math.Abs(scoreA - scoreB) > 0.005)
-        {
-            return scoreCmp;
-        }
+        int providerRank = GetProviderOrderIndex(settings.EnabledProviders, provider);
+        return new CandidateRankKey(
+            belowMinBarRank,
+            unrequestedInstRank,
+            authDurationConflictRank,
+            effectiveRankScore,
+            syncPreferenceTier,
+            cleanScore,
+            providerRank);
+    }
 
-        int rankA = GetProviderOrderIndex(settings.EnabledProviders, provA);
-        int rankB = GetProviderOrderIndex(settings.EnabledProviders, provB);
-        return rankA.CompareTo(rankB);
+    private readonly record struct CandidateRankKey(
+        int BelowMinBarRank,
+        int UnrequestedInstRank,
+        int AuthDurationConflictRank,
+        double EffectiveRankScore,
+        int SyncPreferenceTier,
+        double RawScore,
+        int ProviderRank) : IComparable<CandidateRankKey>
+    {
+        public int CompareTo(CandidateRankKey other)
+        {
+            int c = BelowMinBarRank.CompareTo(other.BelowMinBarRank);
+            if (c != 0) return c;
+
+            c = UnrequestedInstRank.CompareTo(other.UnrequestedInstRank);
+            if (c != 0) return c;
+
+            c = AuthDurationConflictRank.CompareTo(other.AuthDurationConflictRank);
+            if (c != 0) return c;
+
+            c = other.EffectiveRankScore.CompareTo(EffectiveRankScore);
+            if (c != 0) return c;
+
+            c = other.SyncPreferenceTier.CompareTo(SyncPreferenceTier);
+            if (c != 0) return c;
+
+            c = other.RawScore.CompareTo(RawScore);
+            if (c != 0) return c;
+
+            return ProviderRank.CompareTo(other.ProviderRank);
+        }
     }
 
     private static int GetProviderOrderIndex(IReadOnlyList<LyricProvider>? order, LyricProvider p)
@@ -647,7 +1099,8 @@ public sealed class LyricsEngine : ILyricsEngine
     private readonly record struct ProviderRaceEntry(
         LyricProvider Provider,
         LyricDocument? Document,
-        double MatchScore);
+        double MatchScore,
+        ProviderCandidateDetail? Detail);
 
     public void Dispose()
     {
