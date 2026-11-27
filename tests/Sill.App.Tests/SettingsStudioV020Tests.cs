@@ -11,6 +11,7 @@ using Sill.App.Platform;
 using Sill.App.Services;
 using Sill.App.UI;
 using Sill.App.UI.Controls;
+using Sill.App.UI.Pages;
 using Sill.App.UI.Stage;
 using Sill.Contracts;
 using Xunit;
@@ -78,10 +79,14 @@ public sealed class SettingsStudioV020Tests
         public void SelectMonitor(string? targetMonitorId) => LastSelectedMonitorId = targetMonitorId;
         public void Configure(bool active, int bandCount) { }
 
+        public Func<TrackMetadata, string, CancellationToken, Task<IReadOnlyList<LyricCandidate>>>? OnSearch { get; set; }
+
         public Task<LyricsResolveResult> ResolveAsync(TrackMetadata track, TrackPreference preference, LyricSettings settings, bool forceBypassCache, CancellationToken cancel) =>
             Task.FromResult(new LyricsResolveResult(track.Key, null, "None"));
         public Task<IReadOnlyList<LyricCandidate>> SearchAsync(TrackMetadata track, string customQuery, LyricSettings settings, CancellationToken cancel) =>
-            Task.FromResult<IReadOnlyList<LyricCandidate>>(Array.Empty<LyricCandidate>());
+            OnSearch is not null
+                ? OnSearch(track, customQuery, cancel)
+                : Task.FromResult<IReadOnlyList<LyricCandidate>>(Array.Empty<LyricCandidate>());
         public Task<LyricDocument?> FetchBySourceAsync(SourceRef source, bool preferSimplifiedChinese, CancellationToken cancel) =>
             Task.FromResult<LyricDocument?>(null);
 
@@ -219,6 +224,176 @@ public sealed class SettingsStudioV020Tests
 
         var other = new HotkeyBinding(AppCommandKind.RefreshLyrics, HotModifiers.Alt | HotModifiers.Shift, 0x52);
         Assert.NotNull(StudioHotkeyRecorder.ValidateChord(HotModifiers.Alt | HotModifiers.Shift, 0x52, other, "重新匹配歌词"));
+
+        // Standalone F1..F24 (e.g. F8 = 0x77) registers in GlobalHotkeyManager while bare letters (0x44) are skipped
+        var fKeyBindings = new[]
+        {
+            new HotkeyBinding(AppCommandKind.ToggleVisible, HotModifiers.None, 0x77), // F8
+            new HotkeyBinding(AppCommandKind.RefreshLyrics, HotModifiers.None, 0x44)  // Bare 'D' -> ignored
+        };
+        IReadOnlyList<HotkeyBindingStatus> fKeyStatus = mgr.ApplyBindings(fKeyBindings);
+        Assert.Single(fKeyStatus);
+        Assert.Equal("F8", fKeyStatus[0].EffectiveChordText);
+        Assert.Equal(HotkeyRegistrationState.RegisteredPreferred, fKeyStatus[0].State);
+    }
+
+    [Fact]
+    public async Task SearchRace_ClockTickRowPreservation_DefaultResetConflict_AndDoubleOpenGuard_Hold()
+    {
+        var deps = new StubCoordinatorDeps();
+        using var coordinator = new SceneCoordinator(deps, deps, deps, @"C:\Temp\SillStudioRaceTest", new NoOpStartupRegistrationService());
+        await coordinator.StartAsync();
+
+        var backend = new StubHotkeyBackend();
+        using var hotkeyManager = new GlobalHotkeyManager(backend, reclaimInterval: Timeout.InfiniteTimeSpan);
+        hotkeyManager.ApplyBindings(coordinator.CurrentScene.Settings.Hotkeys);
+
+        // 1. Rapid double-open guard on LazyStudioHost (headlessTestMode: true so zero focus steal!):
+        // OpenSettings + OpenLyricSearch within 0ms spawns ONLY 1 STA thread and lands on SearchAndMigration!
+        using (var host = new LazyStudioHost(coordinator, hotkeyManager, headlessTestMode: true))
+        {
+            host.OpenSettings();
+            host.OpenLyricSearch();
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (host.CurrentTabSnapshot is null && sw.ElapsedMilliseconds < 3000)
+            {
+                await Task.Delay(15);
+            }
+
+            Assert.True(host.IsStudioOpen);
+            Assert.Equal(1, host.SpawnedThreadCount);
+            Assert.Equal(StudioInitialTab.SearchAndMigration, host.CurrentTabSnapshot);
+        }
+
+        // 2. Verify STA page behaviors: Search race + cancelled search finally guard + clock-tick row preservation + default-reset conflict
+        Exception? staError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var dispatcher = Dispatcher.CurrentDispatcher;
+                SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+
+                static void WaitWithDispatcherPump(Task task)
+                {
+                    if (task.IsCompleted)
+                    {
+                        task.GetAwaiter().GetResult();
+                        return;
+                    }
+                    var frame = new DispatcherFrame();
+                    _ = task.ContinueWith(_ => frame.Continue = false, TaskScheduler.Default);
+                    Dispatcher.PushFrame(frame);
+                    task.GetAwaiter().GetResult();
+                }
+
+                using var writer = new StudioSettingsWriter(coordinator, dispatcher, () => { }, _ => { });
+
+                // 2a. StudioHotkeyRecorder.RestoreDefaultFromUser refuses duplicate if other command took Alt+Shift+D
+                var customCurrent = new HotkeyBinding(AppCommandKind.ToggleVisible, HotModifiers.Control | HotModifiers.Alt, 0x4B);
+                var defaultToggle = new HotkeyBinding(AppCommandKind.ToggleVisible, HotModifiers.Alt | HotModifiers.Shift, 0x44);
+                var conflictingOther = new HotkeyBinding(AppCommandKind.RefreshLyrics, HotModifiers.Alt | HotModifiers.Shift, 0x44);
+
+                using var recorder = new StudioHotkeyRecorder(
+                    hotkeyManager,
+                    AppCommandKind.ToggleVisible,
+                    customCurrent,
+                    defaultToggle,
+                    (m, vk) => StudioHotkeyRecorder.ValidateChord(m, vk, conflictingOther, "重新匹配歌词"));
+
+                bool capturedFired = false;
+                recorder.UserCaptured += _ => capturedFired = true;
+                recorder.RestoreDefaultFromUser();
+                Assert.False(capturedFired);
+                Assert.Equal(customCurrent, recorder.Binding);
+
+                // 2b. PlayersAndFilteringPage preserves Session row UIElement across clock-only MediaSnapshot ticks
+                var trackA = new TrackMetadata(new TrackKey("jay|晴天"), "晴天", new[] { "周杰伦" }, "叶惠美", 269_000);
+                var sess = new[] { new SessionSummary("ncm", "cloudmusic.exe", "网易云音乐", PlayState.Playing, true) };
+                var mediaTick1 = new MediaSnapshot(10, "ncm", "cloudmusic.exe", trackA, null, new ClockAnchor(1, 100, 1000, 1.0, 0, 0, PlayState.Playing, ClockQuality.Reported), TransportCapabilities.Play, sess);
+                deps.EmitMedia(mediaTick1);
+
+                using var playersPage = new PlayersAndFilteringPage(writer, coordinator.CurrentScene);
+                playersPage.Apply(new Sill.App.UI.Pages.StudioSceneSnapshot(coordinator.CurrentScene, hotkeyManager.GetStatuses(), null), Sill.App.UI.Pages.StudioDirtyFlags.All);
+                UIElement? rowBeforeTick = playersPage.FirstRenderedSessionRow;
+                Assert.NotNull(rowBeforeTick);
+
+                // Emit clock-only tick (Generation 11, PositionMs 2000, identical session state)
+                var mediaTick2 = mediaTick1 with { Generation = 11, Clock = mediaTick1.Clock with { Revision = 2, PositionMs = 2000 } };
+                deps.EmitMedia(mediaTick2);
+                playersPage.Apply(new Sill.App.UI.Pages.StudioSceneSnapshot(coordinator.CurrentScene, hotkeyManager.GetStatuses(), null), Sill.App.UI.Pages.StudioDirtyFlags.Media);
+                Assert.Same(rowBeforeTick, playersPage.FirstRenderedSessionRow);
+
+                // 2c. SearchAndMigrationPage purges Track A results on Track B search & guards cancelled search finally
+                deps.OnSearch = (_, q, _) =>
+                {
+                    if (q.Contains("晴天"))
+                    {
+                        IReadOnlyList<LyricCandidate> resA = new[]
+                        {
+                            new LyricCandidate(new SourceRef(LyricProvider.QQMusic, "97773"), "晴天", "周杰伦", "叶惠美", 269_000, SyncLevel.SyllableSynced, 1.0, "")
+                        };
+                        return Task.FromResult(resA);
+                    }
+                    return Task.FromResult<IReadOnlyList<LyricCandidate>>(Array.Empty<LyricCandidate>());
+                };
+
+                using var searchPage = new Sill.App.UI.Pages.SearchAndMigrationPage(coordinator, writer, coordinator.CurrentScene);
+                searchPage.TriggerSearchAsync("晴天 周杰伦").GetAwaiter().GetResult();
+                Assert.Equal(1, searchPage.RenderedCandidateCount);
+                UIElement? candRow1 = searchPage.FirstRenderedCandidateRow;
+                Assert.NotNull(candRow1);
+
+                // Clock-only tick preserves candidate row button instance!
+                var mediaTick3 = mediaTick2 with { Generation = 12, Clock = mediaTick2.Clock with { Revision = 3, PositionMs = 3000 } };
+                deps.EmitMedia(mediaTick3);
+                searchPage.Apply(new Sill.App.UI.Pages.StudioSceneSnapshot(coordinator.CurrentScene, hotkeyManager.GetStatuses(), null), Sill.App.UI.Pages.StudioDirtyFlags.Media);
+                Assert.Same(candRow1, searchPage.FirstRenderedCandidateRow);
+
+                // Switch to Track B and start slow Search B1 -> Track A's rows MUST be cleared and stay 0 during mid-flight media ticks!
+                var trackB = new TrackMetadata(new TrackKey("jay|搁浅"), "搁浅", new[] { "周杰伦" }, "七里香", 240_000);
+                deps.EmitMedia(mediaTick3 with { Generation = 13, Track = trackB });
+
+                var b1Gate = new TaskCompletionSource<IReadOnlyList<LyricCandidate>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var b2Gate = new TaskCompletionSource<IReadOnlyList<LyricCandidate>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int searchCall = 0;
+                deps.OnSearch = (_, _, _) => Interlocked.Increment(ref searchCall) == 1 ? b1Gate.Task : b2Gate.Task;
+
+                Task searchB1 = searchPage.TriggerSearchAsync("搁浅 周杰伦");
+                Assert.Equal(0, searchPage.RenderedCandidateCount);
+                Assert.False(searchPage.IsSearchButtonEnabled);
+
+                // Mid-flight media tick while B1 is pending MUST NOT resurrect Track A's rows!
+                deps.EmitMedia(mediaTick3 with { Generation = 14, Track = trackB, Clock = mediaTick3.Clock with { Revision = 4, PositionMs = 4000 } });
+                searchPage.Apply(new Sill.App.UI.Pages.StudioSceneSnapshot(coordinator.CurrentScene, hotkeyManager.GetStatuses(), null), Sill.App.UI.Pages.StudioDirtyFlags.Media);
+                Assert.Equal(0, searchPage.RenderedCandidateCount);
+
+                // Start Search B2 (cancels B1), then let B1 finish -> button must remain disabled while B2 is still running!
+                Task searchB2 = searchPage.TriggerSearchAsync("搁浅 周杰伦 完整版");
+                b1Gate.TrySetResult(Array.Empty<LyricCandidate>());
+                WaitWithDispatcherPump(searchB1);
+                Assert.False(searchPage.IsSearchButtonEnabled);
+
+                b2Gate.TrySetResult(new[]
+                {
+                    new LyricCandidate(new SourceRef(LyricProvider.QQMusic, "102065750"), "搁浅", "周杰伦", "七里香", 240_000, SyncLevel.SyllableSynced, 1.0, "")
+                });
+                WaitWithDispatcherPump(searchB2);
+                Assert.True(searchPage.IsSearchButtonEnabled);
+                Assert.Equal(1, searchPage.RenderedCandidateCount);
+
+                dispatcher.InvokeShutdown();
+            }
+            catch (Exception ex)
+            {
+                staError = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
+        Assert.Null(staError);
     }
 
     [Fact]

@@ -160,8 +160,8 @@ public static class WinShunStudioTokens
     {
         int clamped = Math.Clamp(opacityPercent, 0, 100);
         uint alpha = (uint)Math.Clamp((int)Math.Round(clamped * 255.0 / 100.0), 0, 255);
-        uint rgb = currentArgb & 0x00FFFFFFu;
-        if (rgb == 0)
+        uint rgb = currentArgb == 0 ? 0x0016161Au : (currentArgb & 0x00FFFFFFu);
+        if (alpha == 0 && rgb == 0)
         {
             rgb = 0x0016161Au;
         }

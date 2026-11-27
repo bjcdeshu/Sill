@@ -52,6 +52,10 @@ public sealed class SearchAndMigrationPage : IStudioPage
     private TrackKey? _searchedTrackKey;
     private string _searchedTrackTitle = string.Empty;
     private IReadOnlyList<LyricCandidate> _lastResults = Array.Empty<LyricCandidate>();
+    private IReadOnlyList<LyricCandidate>? _lastRenderedResultsRef;
+    private bool _lastRenderedHasActiveTrack;
+    private bool _lastRenderedIsStale;
+    private SourceRef? _lastRenderedManualBind;
     private CancellationTokenSource? _searchCts;
     private bool _userEditedQuery;
     private bool _suppressQueryEditTracking;
@@ -257,6 +261,16 @@ public sealed class SearchAndMigrationPage : IStudioPage
 
     public UIElement RootElement => _scrollViewer;
 
+    public int RenderedCandidateCount => _candidatesHost.Children.Count;
+    public UIElement? FirstRenderedCandidateRow => _candidatesHost.Children.Count > 0 ? _candidatesHost.Children[0] : null;
+    public bool IsSearchButtonEnabled => _searchBtn.IsEnabled;
+
+    public Task TriggerSearchAsync(string query)
+    {
+        _searchQueryField.Text = query;
+        return ExecuteManualSearchAsync();
+    }
+
     public void SetPageActive(bool active)
     {
         if (active)
@@ -398,8 +412,14 @@ public sealed class SearchAndMigrationPage : IStudioPage
         var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         _searchCts = cts;
 
-        _searchedTrackKey = liveTrack?.Key;
-        _searchedTrackTitle = liveTrack?.Title ?? query;
+        TrackKey? initiatedTrackKey = liveTrack?.Key;
+        string initiatedTitle = liveTrack?.Title ?? query;
+
+        // Immediately purge previous track's results so in-flight media ticks can never re-render stale rows under the new track key
+        _lastResults = Array.Empty<LyricCandidate>();
+        _lastRenderedResultsRef = null;
+        _searchedTrackKey = initiatedTrackKey;
+        _searchedTrackTitle = initiatedTitle;
         _staleSearchBanner.Visibility = Visibility.Collapsed;
         _searchBtn.IsEnabled = false;
         StudioWidgets.SetButtonLabel(_searchBtn, "检索中…");
@@ -409,11 +429,13 @@ public sealed class SearchAndMigrationPage : IStudioPage
         try
         {
             IReadOnlyList<LyricCandidate> results = await _coordinator.SearchLyricsAsync(queryTrack, query, cts.Token);
-            if (_disposed || cts.IsCancellationRequested)
+            if (_disposed || cts.IsCancellationRequested || !ReferenceEquals(_searchCts, cts))
             {
                 return;
             }
 
+            _searchedTrackKey = initiatedTrackKey;
+            _searchedTrackTitle = initiatedTitle;
             _lastResults = results;
             if (results.Count == 0)
             {
@@ -425,21 +447,21 @@ public sealed class SearchAndMigrationPage : IStudioPage
                 ? $"共检索到 {results.Count} 条候选，展示匹配度最高的前 15 条："
                 : $"共检索到 {results.Count} 条候选歌词：";
 
-            RebuildCandidateRows();
+            RefreshStaleBannerAndCandidateBindState(forceRebuild: true);
         }
         catch (OperationCanceledException)
         {
         }
         catch (Exception ex)
         {
-            if (!_disposed)
+            if (!_disposed && ReferenceEquals(_searchCts, cts))
             {
                 _searchStatusText.Text = $"检索失败：{ex.Message}";
             }
         }
         finally
         {
-            if (!_disposed)
+            if (!_disposed && ReferenceEquals(_searchCts, cts))
             {
                 _searchBtn.IsEnabled = true;
                 StudioWidgets.SetButtonLabel(_searchBtn, "搜索词源");
@@ -447,7 +469,7 @@ public sealed class SearchAndMigrationPage : IStudioPage
         }
     }
 
-    private void RefreshStaleBannerAndCandidateBindState()
+    private void RefreshStaleBannerAndCandidateBindState(bool forceRebuild = false)
     {
         if (_lastResults.Count == 0)
         {
@@ -456,13 +478,15 @@ public sealed class SearchAndMigrationPage : IStudioPage
         }
 
         TrackMetadata? currentTrack = _latestScene.Media.Track;
-        bool isStale = _searchedTrackKey is not null &&
-                       currentTrack is not null &&
-                       !Equals(_searchedTrackKey, currentTrack.Key);
+        bool hasActiveTrack = currentTrack is not null && !string.IsNullOrWhiteSpace(currentTrack.Title);
+        bool isStale = ComputeIsSearchStale(currentTrack, hasActiveTrack);
 
         if (isStale)
         {
-            _staleSearchBanner.Update($"播放曲目已切换，下方列表仍为《{_searchedTrackTitle}》的搜索结果。", StudioBadgeKind.Warning);
+            string msg = _searchedTrackKey is null
+                ? $"当前已开始播放《{currentTrack?.Title}》，下方列表为未播放时的预检结果。"
+                : $"播放曲目已切换，下方列表仍为《{_searchedTrackTitle}》的搜索结果。";
+            _staleSearchBanner.Update(msg, StudioBadgeKind.Warning);
             _staleSearchBanner.Visibility = Visibility.Visible;
         }
         else
@@ -470,20 +494,31 @@ public sealed class SearchAndMigrationPage : IStudioPage
             _staleSearchBanner.Visibility = Visibility.Collapsed;
         }
 
-        RebuildCandidateRows();
+        RebuildCandidateRows(forceRebuild);
     }
 
-    private void RebuildCandidateRows()
+    private bool ComputeIsSearchStale(TrackMetadata? currentTrack, bool hasActiveTrack)
     {
-        _candidatesHost.Children.Clear();
+        if (_searchedTrackKey is null)
+        {
+            // Initiated while idle; if a track started playing later, require re-search before binding
+            return hasActiveTrack;
+        }
+        return !hasActiveTrack || currentTrack is null || !Equals(_searchedTrackKey, currentTrack.Key);
+    }
+
+    private void RebuildCandidateRows(bool forceRebuild)
+    {
         if (_lastResults.Count == 0)
         {
+            _candidatesHost.Children.Clear();
+            _lastRenderedResultsRef = null;
             return;
         }
 
         TrackMetadata? activeTrack = _latestScene.Media.Track;
         bool hasActiveTrack = activeTrack is not null && !string.IsNullOrWhiteSpace(activeTrack.Title);
-        bool isStale = _searchedTrackKey is not null && activeTrack is not null && !Equals(_searchedTrackKey, activeTrack.Key);
+        bool isStale = ComputeIsSearchStale(activeTrack, hasActiveTrack);
 
         SourceRef? activeManualBind = null;
         if (hasActiveTrack && activeTrack is not null &&
@@ -491,6 +526,22 @@ public sealed class SearchAndMigrationPage : IStudioPage
         {
             activeManualBind = pref.ManualBinding;
         }
+
+        // Preserve candidate Bind buttons across clock-only SMTC timeline ticks when state is unchanged
+        if (!forceRebuild &&
+            ReferenceEquals(_lastRenderedResultsRef, _lastResults) &&
+            _lastRenderedHasActiveTrack == hasActiveTrack &&
+            _lastRenderedIsStale == isStale &&
+            Equals(_lastRenderedManualBind, activeManualBind))
+        {
+            return;
+        }
+
+        _lastRenderedResultsRef = _lastResults;
+        _lastRenderedHasActiveTrack = hasActiveTrack;
+        _lastRenderedIsStale = isStale;
+        _lastRenderedManualBind = activeManualBind;
+        _candidatesHost.Children.Clear();
 
         foreach (LyricCandidate cand in _lastResults.Take(15))
         {
@@ -553,12 +604,13 @@ public sealed class SearchAndMigrationPage : IStudioPage
 
             SourceRef capturedSource = cand.Source;
             string capturedTitle = cand.Title;
+            TrackKey? expectedTrackKey = _searchedTrackKey;
             WpfButton bindBtn = StudioWidgets.CreateButton(
                 isBound ? "已绑定 ✓" : "绑定此词",
                 () =>
                 {
                     TrackMetadata? target = _latestScene.Media.Track;
-                    if (target is not null)
+                    if (target is not null && expectedTrackKey is not null && Equals(target.Key, expectedTrackKey))
                     {
                         _ = _coordinator.BindManualLyricAsync(target.Key, capturedSource);
                         _searchStatusText.Text = $"已为《{target.Title}》绑定：{capturedTitle} ({FormatProviderName(capturedSource.Provider)})";

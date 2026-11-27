@@ -37,7 +37,19 @@ public sealed class PlayersAndFilteringPage : IStudioPage
     private readonly TextBlock _ruleInputErrorText;
     private readonly StackPanel _rulesListHost;
 
+    private readonly record struct SessionRowSignature(
+        string SessionId,
+        string AppId,
+        string DisplayName,
+        PlayState State,
+        bool HasReportedTimeline,
+        bool IsSelected,
+        bool IsPinned,
+        ClockQuality SelectedClockQuality);
+
     private IReadOnlyList<PlayerRule> _currentRules = Array.Empty<PlayerRule>();
+    private List<SessionRowSignature>? _lastSessionSignatures;
+    private string? _lastOfflinePinnedId;
 
     public PlayersAndFilteringPage(StudioSettingsWriter writer, OverlayScene initialScene)
     {
@@ -143,6 +155,8 @@ public sealed class PlayersAndFilteringPage : IStudioPage
 
     public UIElement RootElement => _scrollViewer;
 
+    public UIElement? FirstRenderedSessionRow => _sessionsHost.Children.Count > 0 ? _sessionsHost.Children[0] : null;
+
     public void SetPageActive(bool active) { }
 
     public void Apply(StudioSceneSnapshot snapshot, StudioDirtyFlags dirty)
@@ -215,8 +229,6 @@ public sealed class PlayersAndFilteringPage : IStudioPage
 
     private void RebuildSessionsList(MediaSnapshot media, string? pinnedAppId)
     {
-        _sessionsHost.Children.Clear();
-
         var ordered = media.Sessions
             .OrderByDescending(s => string.Equals(s.SessionId, media.SelectedSessionId, StringComparison.Ordinal))
             .ThenByDescending(s => s.State == PlayState.Playing)
@@ -224,7 +236,40 @@ public sealed class PlayersAndFilteringPage : IStudioPage
             .ThenBy(s => s.DisplayName, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
 
+        var nextSignatures = new List<SessionRowSignature>(ordered.Count);
         bool pinnedMatchedLive = false;
+        foreach (SessionSummary s in ordered)
+        {
+            bool isSelected = string.Equals(s.SessionId, media.SelectedSessionId, StringComparison.Ordinal);
+            bool isPinned = !string.IsNullOrWhiteSpace(pinnedAppId) && WildcardPatternMatcher.IsMatch(s.AppId, pinnedAppId);
+            if (isPinned) pinnedMatchedLive = true;
+
+            nextSignatures.Add(new SessionRowSignature(
+                s.SessionId,
+                s.AppId,
+                s.DisplayName,
+                s.State,
+                s.HasReportedTimeline,
+                isSelected,
+                isPinned,
+                isSelected ? media.Clock.Quality : ClockQuality.Unknown));
+        }
+
+        string? nextOfflinePinned = (!string.IsNullOrWhiteSpace(pinnedAppId) && !pinnedMatchedLive)
+            ? pinnedAppId
+            : null;
+
+        // Preserve live Button instances across clock-only 1Hz SMTC timeline updates
+        if (_lastSessionSignatures is not null &&
+            _lastSessionSignatures.SequenceEqual(nextSignatures) &&
+            string.Equals(_lastOfflinePinnedId, nextOfflinePinned, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastSessionSignatures = nextSignatures;
+        _lastOfflinePinnedId = nextOfflinePinned;
+        _sessionsHost.Children.Clear();
 
         foreach (SessionSummary sess in ordered)
         {

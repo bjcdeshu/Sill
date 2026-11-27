@@ -80,7 +80,6 @@ public sealed class SettingsStudioWindow : Window
 
     private StudioInitialTab _selectedTab;
     private OverlayScene _appliedScene;
-    private OverlayScene? _pendingScene;
     private IReadOnlyList<HotkeyBindingStatus> _latestHotkeys;
     private LyricifyImportOutcome? _lastImportOutcome;
     private int _scenePumpQueued;
@@ -159,6 +158,8 @@ public sealed class SettingsStudioWindow : Window
         UpdateFooterStatus(_appliedScene);
         SelectTab(initialTab);
     }
+
+    public StudioInitialTab SelectedTab => _selectedTab;
 
     public void SelectTab(StudioInitialTab tab)
     {
@@ -588,8 +589,14 @@ public sealed class SettingsStudioWindow : Window
             StudioRender.SetIsKeyboardFocusMode(this, true);
         }
 
-        // Ctrl+1..6 quick page navigation
-        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        // Never intercept chords when a StudioHotkeyRecorder has keyboard focus
+        if (StudioHotkeyRecorder.IsFocusInsideRecorder(Keyboard.FocusedElement as DependencyObject))
+        {
+            return;
+        }
+
+        // Exact Ctrl+1..6 quick page navigation (ignore Ctrl+Shift / Ctrl+Alt chords)
+        if (Keyboard.Modifiers == ModifierKeys.Control)
         {
             int target = e.Key switch
             {
@@ -614,9 +621,8 @@ public sealed class SettingsStudioWindow : Window
         StudioRender.SetIsKeyboardFocusMode(this, false);
     }
 
-    private void OnCoordinatorScenePublished(OverlayScene scene)
+    private void OnCoordinatorScenePublished(OverlayScene _)
     {
-        Volatile.Write(ref _pendingScene, scene);
         if (Interlocked.Exchange(ref _scenePumpQueued, 1) == 0)
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(PumpCoalescedScene));
@@ -631,11 +637,8 @@ public sealed class SettingsStudioWindow : Window
             return;
         }
 
-        OverlayScene? latest = Volatile.Read(ref _pendingScene);
-        if (latest is not null)
-        {
-            ApplyCoalescedScene(latest, StudioDirtyFlags.None);
-        }
+        // Always read monotonic CurrentScene directly so out-of-order event delivery never regresses state
+        ApplyCoalescedScene(_coordinator.CurrentScene, StudioDirtyFlags.None);
     }
 
     private void OnHotkeyStatusChanged(IReadOnlyList<HotkeyBindingStatus> statuses)
@@ -660,6 +663,15 @@ public sealed class SettingsStudioWindow : Window
 
     private void ApplyCoalescedScene(OverlayScene next, StudioDirtyFlags forcedFlags)
     {
+        if (next.Revision < _appliedScene.Revision)
+        {
+            if (forcedFlags == StudioDirtyFlags.None)
+            {
+                return;
+            }
+            next = _coordinator.CurrentScene;
+        }
+
         StudioDirtyFlags dirty = forcedFlags;
 
         if (!ReferenceEquals(next.Settings, _appliedScene.Settings))

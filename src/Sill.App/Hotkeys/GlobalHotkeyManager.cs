@@ -383,7 +383,8 @@ public sealed class GlobalHotkeyManager : IDisposable
 
         foreach (HotkeyBinding binding in bindings)
         {
-            if (binding.Modifiers == HotModifiers.None || binding.VirtualKey <= 0)
+            bool isStandaloneFunctionKey = binding.Modifiers == HotModifiers.None && binding.VirtualKey is >= 0x70 and <= 0x87;
+            if (binding.VirtualKey <= 0 || (binding.Modifiers == HotModifiers.None && !isStandaloneFunctionKey))
             {
                 continue;
             }

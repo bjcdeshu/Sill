@@ -118,6 +118,22 @@ public sealed class StudioHotkeyRecorder : Grid, IDisposable
 
     public bool IsUserInteracting => _isRecording;
 
+    public static bool IsFocusInsideRecorder(DependencyObject? focusedElement)
+    {
+        DependencyObject? cur = focusedElement;
+        while (cur is not null)
+        {
+            if (cur is StudioHotkeyRecorder)
+            {
+                return true;
+            }
+            cur = cur is Visual || cur is System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(cur)
+                : LogicalTreeHelper.GetParent(cur);
+        }
+        return false;
+    }
+
     public HotkeyBinding Binding
     {
         get => _currentBinding;
@@ -302,8 +318,16 @@ public sealed class StudioHotkeyRecorder : Grid, IDisposable
         RenderIdleKeycaps();
     }
 
-    private void RestoreDefaultFromUser()
+    public void RestoreDefaultFromUser()
     {
+        string? error = _customValidator?.Invoke(_defaultBinding.Modifiers, _defaultBinding.VirtualKey)
+                        ?? ValidateChord(_defaultBinding.Modifiers, _defaultBinding.VirtualKey);
+        if (error is not null)
+        {
+            ShowValidationError(error);
+            return;
+        }
+
         bool changed = !Equals(_currentBinding, _defaultBinding);
         _currentBinding = _defaultBinding;
         RenderIdleKeycaps();
