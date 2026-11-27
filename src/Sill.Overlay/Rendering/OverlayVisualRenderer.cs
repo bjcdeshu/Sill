@@ -74,6 +74,7 @@ public sealed class OverlayVisualRenderer : IDisposable
     private CompositionSurfaceBrush? _coverBrush;
     private int _coverSurfSize;
     private string? _cachedCoverHash;
+    private bool _coverSurfaceDirty = true;
     private CoverArtPaletteExtractor.DecodedArtworkResult? _decodedCover;
     private uint? _extractedCoverAccentArgb;
 
@@ -1143,6 +1144,15 @@ public sealed class OverlayVisualRenderer : IDisposable
             return;
         }
 
+        string identity = cover?.IdentityHash ?? string.Empty;
+        if (identity != _cachedCoverHash)
+        {
+            _cachedCoverHash = identity;
+            _decodedCover = CoverArtPaletteExtractor.TryDecodeThumbnailAndPalette(_wicFactory, cover, targetSizePx: 64);
+            _extractedCoverAccentArgb = _decodedCover?.SpectrumAccentArgb ?? cover?.SuggestedAccentArgb;
+            _coverSurfaceDirty = true;
+        }
+
         RectPx coverBox = layout.CoverArtCanvasPx;
         if (coverBox.Width <= 0 || coverBox.Height <= 0)
         {
@@ -1153,28 +1163,21 @@ public sealed class OverlayVisualRenderer : IDisposable
         _coverVisual.IsVisible = true;
         int sizePx = Math.Max(16, coverBox.Width);
 
-        string identity = cover?.IdentityHash ?? string.Empty;
-        if (identity != _cachedCoverHash)
-        {
-            _cachedCoverHash = identity;
-            _decodedCover = CoverArtPaletteExtractor.TryDecodeThumbnailAndPalette(_wicFactory, cover, targetSizePx: 64);
-            _extractedCoverAccentArgb = _decodedCover?.SpectrumAccentArgb ?? cover?.SuggestedAccentArgb;
-            _coverSurfSize = 0; // Force surface redraw
-        }
-
-        if (_coverSurface is null || _coverSurfSize != sizePx)
+        if (_coverSurface is null || _coverSurfSize != sizePx || _coverSurfaceDirty)
         {
             if (_coverSurface is null)
             {
                 _coverSurface = CompositionEffectsInterop.CreatePremultipliedSurface(_compGraphics, sizePx, sizePx);
                 _coverBrush = _compositor.CreateSurfaceBrush(_coverSurface);
                 _coverVisual.Brush = _coverBrush;
+                _coverSurfSize = sizePx;
             }
-            else
+            else if (_coverSurfSize != sizePx)
             {
                 CompositionEffectsInterop.ResizeDrawingSurface(_coverSurface, sizePx, sizePx);
+                _coverSurfSize = sizePx;
             }
-            _coverSurfSize = sizePx;
+            _coverSurfaceDirty = false;
 
             float r = Math.Clamp(layout.CoverArtRadiusPx, 2f, sizePx * 0.45f);
             CompositionEffectsInterop.DrawOnSurface(_coverSurface, sizePx, sizePx, (dc, _) =>
@@ -1661,5 +1664,10 @@ public sealed class OverlayVisualRenderer : IDisposable
         _cachedSourceLine = null;
         _cachedLyricKey = default;
         _cachedChromeKey = default;
+        _coverSurfSize = 0;
+        _cachedCoverHash = null;
+        _coverSurfaceDirty = true;
+        _decodedCover = null;
+        _extractedCoverAccentArgb = null;
     }
 }

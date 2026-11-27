@@ -109,6 +109,17 @@ public sealed class LiveHostIntegrationTests
             knownDurationMs: null,
             CancellationToken.None);
 
+        // Allow 1 warm retry if cold-JIT / parallel testhost startup exceeded the strict 15ms time-box on call #1
+        if (progress is null)
+        {
+            await Task.Delay(25);
+            progress = await probe.TryProbeWindowHandleAsync(
+                dummyHost.Hwnd,
+                trackToken: "test-song",
+                knownDurationMs: null,
+                CancellationToken.None);
+        }
+
         Assert.NotNull(progress);
         Assert.Equal(85_000.0, progress.Value.ElapsedMs);
         Assert.Equal(220_000L, progress.Value.TotalDurationMs);

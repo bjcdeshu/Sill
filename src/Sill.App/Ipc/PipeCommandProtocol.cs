@@ -22,12 +22,24 @@ public static class PipeCommandProtocol
         Converters = { new JsonStringEnumConverter() }
     };
 
-    private sealed record WireEnvelope(int Version, AppCommandKind Kind, long? ArgumentMs);
+    private sealed record WireEnvelope(
+        int Version,
+        AppCommandKind Kind,
+        long? ArgumentMs,
+        double? NormalizedX = null,
+        double? NormalizedY = null,
+        string? MonitorId = null);
 
     public static byte[] SerializeToFrame(AppCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
-        var envelope = new WireEnvelope(1, command.Kind, command.ArgumentMs);
+        var envelope = new WireEnvelope(
+            1,
+            command.Kind,
+            command.ArgumentMs,
+            command.NormalizedX,
+            command.NormalizedY,
+            command.MonitorId);
         string json = JsonSerializer.Serialize(envelope, SerializerOptions) + "\n";
         byte[] bytes = Encoding.UTF8.GetBytes(json);
         if (bytes.Length > MaxPayloadBytes)
@@ -71,7 +83,12 @@ public static class PipeCommandProtocol
                 return false;
             }
 
-            command = new AppCommand(envelope.Kind, envelope.ArgumentMs);
+            command = new AppCommand(
+                envelope.Kind,
+                envelope.ArgumentMs,
+                envelope.NormalizedX,
+                envelope.NormalizedY,
+                envelope.MonitorId);
             return true;
         }
         catch (JsonException)

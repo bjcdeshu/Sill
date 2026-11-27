@@ -415,7 +415,7 @@ public sealed class SceneCoordinatorTests
             // Simulate Lyricify free-island having HoverHide=false and StartupTask=true
             AppSettings imported = baseline.Settings with
             {
-                Appearance = baseline.Settings.Appearance with { ScalePercent = 75, HideTranslation = true },
+                Appearance = baseline.Settings.Appearance with { ScalePercent = 100, HideTranslation = true },
                 Behavior = baseline.Settings.Behavior with { HoverHide = false, LaunchAtLogin = true }
             };
             return new ImportPreview(
@@ -631,5 +631,93 @@ public sealed class SceneCoordinatorTests
 
         coordinator.Dispose();
         Assert.False(media.SpectrumActive);
+    }
+
+    [Fact]
+    public async Task MidSongCoverUpdate_ProbedDurationHealing_AndTriModeFloatingCommands_WorkEndToEnd()
+    {
+        var time = new FakeTimeSource();
+        var media = new FakeMediaModule();
+        var lyrics = new FakeLyricsModule();
+        var overlay = new FakeOverlayModule();
+
+        var fullStudioGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lyrics.OnResolve = (track, _, _, _) =>
+        {
+            // Simulate duration-less initial query picking a 59s ringtone, then healing once UIA probe discovers 534s!
+            if (track.DurationMs is null or <= 0)
+            {
+                var shortClip = new LyricDocument(
+                    new SourceRef(LyricProvider.Kugou, "ringtone-59s"),
+                    SyncLevel.SyllableSynced,
+                    InferredDurationMs: 59_000,
+                    Lines: new[] { new LyricLine("Short clip", 0, 2000, Array.Empty<LyricSyllable>()) });
+                return Task.FromResult(new LyricsResolveResult(track.Key, shortClip, "RingtoneGuess"));
+            }
+
+            var studioDoc = new LyricDocument(
+                new SourceRef(LyricProvider.NetEase, "426881503"),
+                SyncLevel.LineSynced,
+                InferredDurationMs: 534_000,
+                Lines: new[] { new LyricLine("まだこの世界は", 0, 5000, Array.Empty<LyricSyllable>()) });
+            return Task.FromResult(new LyricsResolveResult(track.Key, studioDoc, "StudioMatch"));
+        };
+
+        using var coordinator = new SceneCoordinator(media, lyrics, overlay, @"C:\Temp\SillTest", new NoOpStartupRegistrationService(), time);
+        var initialGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.ScenePublished += scene =>
+        {
+            if (scene.Lyrics?.Source.Id == "ringtone-59s") initialGate.TrySetResult();
+            if (scene.Lyrics?.Source.Id == "426881503") fullStudioGate.TrySetResult();
+        };
+
+        await coordinator.StartAsync();
+
+        // 1. Track starts with Cover = null and DurationMs = null
+        var snap1 = MakeMedia("sparkle|radwimps", "スパークル (movie ver.)", PlayState.Playing, durationMs: null) with { Generation = 1 };
+        media.EmitMedia(snap1);
+        await initialGate.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // 2. Delayed SMTC cover arrives mid-song on same TrackKey -> Scene republishes immediately with new Cover
+        var coverB = new ArtworkPayload("hash-sparkle-cover", "image/jpeg", new byte[] { 1, 2, 3, 4 }, 0xFF88BBEE);
+        var snap2 = snap1 with { Generation = 2, Cover = coverB };
+        media.EmitMedia(snap2);
+        Assert.Equal("hash-sparkle-cover", coordinator.CurrentScene.Media.Cover?.IdentityHash);
+
+        // 3. NetEase UIA probe discovers real 534,000ms duration -> heals mismatched 59s lyrics automatically!
+        var snap3 = snap2 with
+        {
+            Generation = 3,
+            Track = snap2.Track! with { DurationMs = 534_000 }
+        };
+        media.EmitMedia(snap3);
+        await fullStudioGate.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal("426881503", coordinator.CurrentScene.Lyrics?.Source.Id);
+        Assert.Equal(534_000L, coordinator.CurrentScene.Media.Track?.DurationMs);
+
+        // 4. Scale clamping [85..160] & v0.2.0 Tri-Mode Floating commands + IPC WireEnvelope round-trip
+        AppSettings lowScale = await coordinator.UpdateSettingsAsync(s => s with { Appearance = s.Appearance with { ScalePercent = 60 } });
+        Assert.Equal(85, lowScale.Appearance.ScalePercent);
+        AppSettings highScale = await coordinator.UpdateSettingsAsync(s => s with { Appearance = s.Appearance with { ScalePercent = 210 } });
+        Assert.Equal(160, highScale.Appearance.ScalePercent);
+
+        var moveCmd = new AppCommand(AppCommandKind.UpdateFloatingPosition, NormalizedX: 0.22, NormalizedY: 0.78, MonitorId: "DISPLAY2");
+        byte[] wire = Sill.App.Ipc.PipeCommandProtocol.SerializeToFrame(moveCmd);
+        Assert.True(Sill.App.Ipc.PipeCommandProtocol.TryDeserializeFrame(wire, out AppCommand? roundTripped));
+        Assert.Equal(moveCmd, roundTripped);
+
+        await coordinator.HandleCommandAsync(roundTripped!);
+        Assert.Equal(0.22, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedX);
+        Assert.Equal(0.78, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedY);
+        Assert.Equal("DISPLAY2", coordinator.CurrentScene.Settings.Appearance.FloatingMonitorId);
+
+        await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ToggleFloatingLock));
+        Assert.True(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
+
+        await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ResetFloatingPosition));
+        Assert.Equal(AppearanceSettings.DefaultFloatingNormalizedX, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedX);
+        Assert.Equal(AppearanceSettings.DefaultFloatingNormalizedY, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedY);
+        Assert.Null(coordinator.CurrentScene.Settings.Appearance.FloatingMonitorId);
+        Assert.False(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
     }
 }

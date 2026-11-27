@@ -8,12 +8,22 @@ using System.Threading.Tasks;
 namespace Sill.Contracts;
 
 /// <summary>
-/// Bottom-anchored Liquid Glass silhouettes (Candidate A flush tab &amp; Candidate B magnetic micro-gap pill).
+/// Bottom-anchored or top-anchored Liquid Glass silhouettes (Candidate A flush tab &amp; Candidate B magnetic micro-gap pill).
 /// </summary>
 public enum GlassShape
 {
     FlushBottomTab = 0,
     MicroGapPill = 1
+}
+
+/// <summary>
+/// Tri-mode island docking anchor on the target monitor.
+/// </summary>
+public enum IslandDockMode
+{
+    Bottom = 0,
+    Top = 1,
+    Floating = 2
 }
 
 public enum VanishStyle
@@ -112,7 +122,10 @@ public enum AppCommandKind
     Previous,
     ExpandMiniPlayer,
     CollapseMiniPlayer,
-    Seek
+    Seek,
+    UpdateFloatingPosition,
+    ToggleFloatingLock,
+    ResetFloatingPosition
 }
 
 [Flags]
@@ -180,7 +193,12 @@ public sealed record SessionSummary(
 
 public sealed record MediaCommand(MediaAction Action, long? PositionMs = null);
 
-public sealed record AppCommand(AppCommandKind Kind, long? ArgumentMs = null);
+public sealed record AppCommand(
+    AppCommandKind Kind,
+    long? ArgumentMs = null,
+    double? NormalizedX = null,
+    double? NormalizedY = null,
+    string? MonitorId = null);
 
 /// <summary>
 /// Monotonic QPC-anchored playback clock supporting SMTC PLL, stock NetEase time-boxed UIA probe,
@@ -318,7 +336,7 @@ public sealed record LyricsResolveResult(
 public sealed record AppearanceSettings(
     GlassShape Shape = GlassShape.FlushBottomTab,
     VanishStyle Vanish = VanishStyle.SlideIntoBezel,
-    int ScalePercent = 75,
+    int ScalePercent = 100,
     bool TwoLines = false,
     SecondLineMode Secondary = SecondLineMode.None,
     bool HideTranslation = true,
@@ -342,7 +360,17 @@ public sealed record AppearanceSettings(
     bool BezelReflectionLine = true,
     bool ShowCoverArt = true,
     bool ShowSpectrum = true,
-    int SpectrumBands = 5);
+    int SpectrumBands = 5,
+    IslandDockMode DockMode = IslandDockMode.Bottom,
+    double? FloatingNormalizedX = null,
+    double? FloatingNormalizedY = null,
+    bool FloatingLocked = false,
+    string? FloatingMonitorId = null,
+    bool GlassBlurEnabled = true)
+{
+    public const double DefaultFloatingNormalizedX = 0.5;
+    public const double DefaultFloatingNormalizedY = 0.85;
+}
 
 public sealed record BehaviorSettings(
     bool HoverHide = true,

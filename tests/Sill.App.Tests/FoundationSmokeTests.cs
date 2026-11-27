@@ -11,7 +11,14 @@ public sealed class FoundationSmokeTests
         var defaults = AppSettings.CreateDefault();
         Assert.Equal(GlassShape.FlushBottomTab, defaults.Appearance.Shape);
         Assert.Equal(VanishStyle.SlideIntoBezel, defaults.Appearance.Vanish);
-        Assert.Equal(75, defaults.Appearance.ScalePercent);
+        Assert.Equal(IslandDockMode.Bottom, defaults.Appearance.DockMode);
+        Assert.Equal(100, defaults.Appearance.ScalePercent);
+        Assert.True(defaults.Appearance.GlassBlurEnabled);
+        Assert.False(defaults.Appearance.FloatingLocked);
+        Assert.Null(defaults.Appearance.FloatingNormalizedX);
+        Assert.Null(defaults.Appearance.FloatingNormalizedY);
+        Assert.Equal(0.5, AppearanceSettings.DefaultFloatingNormalizedX);
+        Assert.Equal(0.85, AppearanceSettings.DefaultFloatingNormalizedY);
         Assert.False(defaults.Appearance.TwoLines);
         Assert.True(defaults.Appearance.HideTranslation);
         Assert.True(defaults.Appearance.HideRomanization);

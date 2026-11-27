@@ -229,7 +229,7 @@ public sealed class StateStoreAndHabitImporterTests : IDisposable
         Assert.Empty(preview.Warnings);
 
         AppSettings s = preview.ProposedState.Settings;
-        Assert.Equal(75, s.Appearance.ScalePercent);
+        Assert.Equal(100, s.Appearance.ScalePercent);
         Assert.False(s.Appearance.TwoLines);
         Assert.True(s.Appearance.HideTranslation);
         Assert.True(s.Appearance.HideRomanization);
@@ -250,5 +250,33 @@ public sealed class StateStoreAndHabitImporterTests : IDisposable
         // Re-importing against already-applied state warns about duplicate fingerprint
         ImportPreview secondPreview = await importer.BuildPreviewAsync(fixtureSource, preview.ProposedState, CancellationToken.None);
         Assert.Contains(secondPreview.Warnings, w => w.Contains("already been imported", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Theory]
+    [InlineData(0.50, 90)]
+    [InlineData(0.675, 90)]
+    [InlineData(0.75, 100)]
+    [InlineData(0.825, 110)]
+    [InlineData(0.90, 120)]
+    [InlineData(1.0125, 135)]
+    [InlineData(1.125, 150)]
+    [InlineData(1.35, 160)]
+    public async Task LyricifyHabitImporter_Calibrates0Point75ScaleTo100PercentAndClampsTo90Through160(
+        double lyricifyScale,
+        int expectedSillScalePercent)
+    {
+        string customDir = Path.Combine(_tempDir, $"Scale_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(customDir);
+        string settingsPath = Path.Combine(customDir, "Settings.json");
+        string rawVal = lyricifyScale.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        await File.WriteAllTextAsync(
+            settingsPath,
+            "{\"dynamic_lyrics_island\":{\"scale\":" + rawVal + "}}");
+
+        var importer = new LyricifyHabitImporter();
+        var source = new ImportCandidateSource(customDir, settingsPath, null, null, "Custom");
+        ImportPreview preview = await importer.BuildPreviewAsync(source, UserState.CreateDefault(), CancellationToken.None);
+
+        Assert.Equal(expectedSillScalePercent, preview.ProposedState.Settings.Appearance.ScalePercent);
     }
 }

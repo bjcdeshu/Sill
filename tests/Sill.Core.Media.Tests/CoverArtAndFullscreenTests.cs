@@ -183,4 +183,202 @@ public sealed class CoverArtAndFullscreenTests
             currentProcessId: 9999,
             ShellNotificationState.RunningD3dFullScreen));
     }
+
+    [Fact]
+    public async Task ArtworkSessionCache_SuppressesStaleCarryOver_AcceptsDelayedReplacement_AndEventuallyAcceptsSameAlbum()
+    {
+        const long Freq = 1_000_000; // 1,000 ticks = 1 ms
+        long nowQpc = 10_000_000;
+
+        var coverA = new ArtworkPayload("hash-song-a", "image/jpeg", new byte[] { 1, 2, 3 }, 0xFFE0A080);
+        var coverB = new ArtworkPayload("hash-song-b", "image/jpeg", new byte[] { 4, 5, 6 }, 0xFF80C8E8);
+        var coverBHiRes = new ArtworkPayload("hash-song-b-hd", "image/jpeg", new byte[] { 7, 8, 9 }, 0xFF90D0F0);
+        var coverC = new ArtworkPayload("hash-song-c", "image/jpeg", new byte[] { 10, 11, 12 }, 0xFFD8B0E8);
+
+        var cache = new GsmtcMediaSessionService.ArtworkSessionCache();
+
+        // 1. Song A initial load (stock cloudmusic.exe reports empty Album): displays immediately at t=0ms
+        var outA = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-a"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: false,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverA),
+            cancel: default);
+        Assert.Same(coverA, outA.Artwork);
+
+        // 2. Skip Song A -> Song B: Event #1 has Song B Title/Key, but Thumbnail STILL serves Song A's stale bytes!
+        nowQpc += 50_000; // +50ms
+        var outBStale1 = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-b"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: false,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverA),
+            cancel: default);
+        Assert.Null(outBStale1.Artwork);
+        Assert.True(outBStale1.ShouldScheduleProbes);
+        Assert.Equal("hash-song-a", cache.StaleCarryOverHash);
+
+        // 2b. Follow-up probe at +400ms while cloudmusic.exe STILL hasn't swapped Thumbnail: remains suppressed!
+        nowQpc += 400_000;
+        var outBStale2 = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-b"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: true,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverA),
+            cancel: default);
+        Assert.Null(outBStale2.Artwork);
+        Assert.False(outBStale2.ShouldScheduleProbes);
+
+        // 2c. Event #2 (MediaPropertiesChanged with forceReload=true) at +650ms delivers Song B's real cover!
+        nowQpc += 250_000;
+        var outBFresh = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-b"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: true,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverB),
+            cancel: default);
+        Assert.Same(coverB, outBFresh.Artwork);
+        Assert.True(outBFresh.ShouldCancelProbes);
+        Assert.Null(cache.StaleCarryOverHash);
+
+        // 3. Delayed mid-song cover upgrade on the SAME track (forceReload=true replaces cached coverB -> coverBHiRes!)
+        nowQpc += 300_000;
+        var outBUpgrade = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-b"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: true,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverBHiRes),
+            cancel: default);
+        Assert.Same(coverBHiRes, outBUpgrade.Artwork);
+
+        // 4. Rapid multi-skip Song B -> Song C -> Song D where Song C was still suppressing coverBHiRes:
+        // Song D must STILL remember coverBHiRes as stale carry-over!
+        nowQpc += 100_000;
+        var outCStale = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-c"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: false,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverBHiRes),
+            cancel: default);
+        Assert.Null(outCStale.Artwork);
+
+        nowQpc += 80_000; // User immediately skips again to Song D!
+        var outDStale = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-d"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: false,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverBHiRes),
+            cancel: default);
+        Assert.Null(outDStale.Artwork);
+
+        // 4b. If Song D is genuinely from the exact same album/single (still serving coverBHiRes past 1800ms), accept & display it!
+        nowQpc += 1_850_000; // +1850ms >= 1800ms threshold
+        var outDSameSingleAccepted = await cache.ResolveAsync(
+            sessionId: "cloudmusic.exe",
+            key: new TrackKey("song-d"),
+            album: string.Empty,
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: true,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverBHiRes),
+            cancel: default);
+        Assert.Same(coverBHiRes, outDSameSingleAccepted.Artwork);
+
+        // 5. Explicit matching non-empty Album (e.g. Apple Music / Spotify) accepts same-album cover immediately at t=0ms!
+        nowQpc += 100_000;
+        _ = await cache.ResolveAsync(
+            sessionId: "Spotify.exe",
+            key: new TrackKey("jay-1"),
+            album: "叶惠美",
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: false,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverC),
+            cancel: default);
+
+        nowQpc += 50_000;
+        var outSameExplicitAlbum = await cache.ResolveAsync(
+            sessionId: "Spotify.exe",
+            key: new TrackKey("jay-2"),
+            album: "叶惠美",
+            nowQpc: nowQpc,
+            qpcFrequency: Freq,
+            getQpc: () => nowQpc,
+            hasThumbnail: true,
+            forceReload: false,
+            readThumbnailAsync: _ => Task.FromResult<ArtworkPayload?>(coverC),
+            cancel: default);
+        Assert.Same(coverC, outSameExplicitAlbum.Artwork);
+    }
+
+    [Fact]
+    public void GsmtcMediaSessionService_MediaPropertiesChangedArmsArtworkReload_AndProbedDurationPopulatesTrackMetadata()
+    {
+        using var service = new GsmtcMediaSessionService();
+        Assert.False(service.ConsumeArtworkReloadRequestedForTests());
+
+        service.SignalMediaPropertiesChanged("cloudmusic.exe");
+        Assert.True(service.ConsumeArtworkReloadRequestedForTests());
+        Assert.False(service.ConsumeArtworkReloadRequestedForTests());
+
+        var initialTrack = new TrackMetadata(new TrackKey("搁浅|周杰伦"), "搁浅", new[] { "周杰伦" }, string.Empty, DurationMs: null);
+        var seed = new MediaSnapshot(
+            Generation: 1,
+            SelectedSessionId: "cloudmusic.exe",
+            AppId: "cloudmusic.exe",
+            Track: initialTrack,
+            Cover: null,
+            Clock: ClockAnchor.Empty,
+            Controls: TransportCapabilities.Play | TransportCapabilities.Pause,
+            Sessions: Array.Empty<SessionSummary>());
+        service.SeedCurrentSnapshotForTests(seed);
+
+        MediaSnapshot? published = null;
+        service.Changed += snap => published = snap;
+
+        // Probed duration from NetEase UIA updates Track.DurationMs from null -> 240_000 and fires Changed!
+        service.ApplyProbedDurationForTests(new TrackKey("搁浅|周杰伦"), 240_000);
+        Assert.NotNull(published);
+        Assert.Equal(240_000L, published!.Track?.DurationMs);
+        Assert.Equal(240_000L, service.Current.Track?.DurationMs);
+    }
 }

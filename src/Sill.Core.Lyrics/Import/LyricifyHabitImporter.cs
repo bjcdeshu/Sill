@@ -249,7 +249,8 @@ public sealed class LyricifyHabitImporter : IHabitImporter
     {
         if (TryGetDouble(island, "scale", out double scale) && scale > 0.1)
         {
-            int scalePct = Math.Clamp((int)Math.Round(scale * 100.0), 50, 200);
+            // Lyricify's 0.75 island scale corresponds visually to Sill's 100% standard scale.
+            int scalePct = Math.Clamp((int)Math.Round(scale / 0.75 * 100.0), 90, 160);
             appearance = appearance with { ScalePercent = scalePct };
             mapped.Add($"appearance.ScalePercent = {scalePct}%");
         }

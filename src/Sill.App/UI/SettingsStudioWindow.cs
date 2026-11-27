@@ -359,10 +359,12 @@ public sealed class SettingsStudioWindow : Window
         scaleBody.Children.Add(BuildSegmentedChoiceRow(
             new (string Label, int Value)[]
             {
-                ("65% 极窄", 65),
-                ("75% 紧凑 (默认)", 75),
-                ("85% 均衡", 85),
-                ("100% 标准", 100)
+                ("90% 紧凑", 90),
+                ("100% 标准 (默认)", 100),
+                ("110% 适中", 110),
+                ("120% 舒展", 120),
+                ("135% 醒目", 135),
+                ("150% 大号", 150)
             },
             initial.Appearance.ScalePercent,
             val => _ = _coordinator.UpdateSettingsAsync(s => s with

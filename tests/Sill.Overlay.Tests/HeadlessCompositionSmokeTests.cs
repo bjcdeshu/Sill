@@ -199,9 +199,25 @@ public sealed class HeadlessCompositionSmokeTests
         {
             Appearance = settingsFlush.Appearance with { Shape = GlassShape.MicroGapPill, SpectrumBands = 3 }
         };
+        byte[] coralBmp = CreateSolidBmp2x2(b: 80, g: 140, r: 240);
+        byte[] cyanBmp = CreateSolidBmp2x2(b: 240, g: 195, r: 85);
+        var mediaWithCoralCover = media with { Generation = 2, Cover = new ArtworkPayload("hash-coral-1", "image/bmp", coralBmp) };
+        var mediaWithCyanCover = media with { Generation = 3, Cover = new ArtworkPayload("hash-cyan-2", "image/bmp", cyanBmp) };
+
         controller.ApplyScene(sceneFlush with
         {
             Revision = 2,
+            Media = mediaWithCoralCover,
+            Settings = settingsPill,
+            MiniPlayerExpanded = true
+        });
+        Thread.Sleep(30);
+
+        // Mid-song cover IdentityHash replacement on the SAME TrackKey repaints cover squircle & cover-tinted spectrum cleanly
+        controller.ApplyScene(sceneFlush with
+        {
+            Revision = 3,
+            Media = mediaWithCyanCover,
             Settings = settingsPill,
             MiniPlayerExpanded = true
         });
@@ -252,5 +268,26 @@ public sealed class HeadlessCompositionSmokeTests
         byte g = (byte)(decoded.SpectrumAccentArgb >> 8);
         byte b = (byte)decoded.SpectrumAccentArgb;
         Assert.True(r <= 240 && g <= 240 && b <= 242);
+    }
+
+    private static byte[] CreateSolidBmp2x2(byte b, byte g, byte r)
+    {
+        byte[] bmp = new byte[54 + 16];
+        bmp[0] = (byte)'B';
+        bmp[1] = (byte)'M';
+        BitConverter.TryWriteBytes(bmp.AsSpan(2, 4), bmp.Length);
+        BitConverter.TryWriteBytes(bmp.AsSpan(10, 4), 54);
+        BitConverter.TryWriteBytes(bmp.AsSpan(14, 4), 40);
+        BitConverter.TryWriteBytes(bmp.AsSpan(18, 4), 2);
+        BitConverter.TryWriteBytes(bmp.AsSpan(22, 4), 2);
+        BitConverter.TryWriteBytes(bmp.AsSpan(26, 2), (ushort)1);
+        BitConverter.TryWriteBytes(bmp.AsSpan(28, 2), (ushort)24);
+        for (int row = 0; row < 2; row++)
+        {
+            int off = 54 + row * 8;
+            bmp[off + 0] = b; bmp[off + 1] = g; bmp[off + 2] = r;
+            bmp[off + 3] = b; bmp[off + 4] = g; bmp[off + 5] = r;
+        }
+        return bmp;
     }
 }

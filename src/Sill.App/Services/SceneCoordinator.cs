@@ -312,6 +312,44 @@ public sealed class SceneCoordinator : IDisposable
                 }
                 break;
 
+            case AppCommandKind.UpdateFloatingPosition:
+                if (command.NormalizedX is double nx && !double.IsNaN(nx) && !double.IsInfinity(nx) &&
+                    command.NormalizedY is double ny && !double.IsNaN(ny) && !double.IsInfinity(ny))
+                {
+                    await UpdateSettingsAsync(s => s with
+                    {
+                        Appearance = s.Appearance with
+                        {
+                            FloatingNormalizedX = Math.Clamp(nx, 0.0, 1.0),
+                            FloatingNormalizedY = Math.Clamp(ny, 0.0, 1.0),
+                            FloatingMonitorId = string.IsNullOrWhiteSpace(command.MonitorId)
+                                ? s.Appearance.FloatingMonitorId
+                                : command.MonitorId
+                        }
+                    }, cancel).ConfigureAwait(false);
+                }
+                break;
+
+            case AppCommandKind.ToggleFloatingLock:
+                await UpdateSettingsAsync(s => s with
+                {
+                    Appearance = s.Appearance with { FloatingLocked = !s.Appearance.FloatingLocked }
+                }, cancel).ConfigureAwait(false);
+                break;
+
+            case AppCommandKind.ResetFloatingPosition:
+                await UpdateSettingsAsync(s => s with
+                {
+                    Appearance = s.Appearance with
+                    {
+                        FloatingNormalizedX = AppearanceSettings.DefaultFloatingNormalizedX,
+                        FloatingNormalizedY = AppearanceSettings.DefaultFloatingNormalizedY,
+                        FloatingMonitorId = null,
+                        FloatingLocked = false
+                    }
+                }, cancel).ConfigureAwait(false);
+                break;
+
             case AppCommandKind.ImportLyricifyBaseline:
             {
                 LyricifyImportOutcome outcome = await TryImportLyricifyAsync(customFolder: null, isAutomaticFirstRun: false, cancel).ConfigureAwait(false);
@@ -777,6 +815,7 @@ public sealed class SceneCoordinator : IDisposable
         out bool shouldResolve)
     {
         TrackKey? prevKey = _media.Track?.Key;
+        long? prevDurationMs = _media.Track?.DurationMs;
         PlayState prevPlayState = _media.Clock.State;
         _media = nextMedia;
 
@@ -812,6 +851,20 @@ public sealed class SceneCoordinator : IDisposable
                 _toastExpiryTimer?.Dispose();
                 _toastExpiryTimer = null;
                 _toastUntilQpc = null;
+            }
+        }
+        else if (nextMedia.Track is { DurationMs: long newlyKnownDurationMs and > 0 } updatedTrack &&
+                 prevDurationMs is null or <= 0 &&
+                 !string.IsNullOrWhiteSpace(updatedTrack.Title))
+        {
+            // When NetEase UIA probe discovers real DurationMs mid-song on a previously duration-less track,
+            // re-resolve if no lyrics were found yet OR if an earlier duration-less guess mismatched by > 12s!
+            bool durationMismatched = _currentLyrics?.InferredDurationMs is long inferredMs &&
+                                      Math.Abs(inferredMs - newlyKnownDurationMs) > 12_000;
+            if (_currentLyrics is null || durationMismatched)
+            {
+                trackToResolve = updatedTrack;
+                shouldResolve = true;
             }
         }
 
@@ -1455,6 +1508,15 @@ public sealed class SceneCoordinator : IDisposable
         VanishStyle vanish = Enum.IsDefined(settings.Appearance.Vanish)
             ? settings.Appearance.Vanish
             : VanishStyle.SlideIntoBezel;
+        IslandDockMode dockMode = Enum.IsDefined(settings.Appearance.DockMode)
+            ? settings.Appearance.DockMode
+            : IslandDockMode.Bottom;
+        double? floatX = settings.Appearance.FloatingNormalizedX is double fx && !double.IsNaN(fx) && !double.IsInfinity(fx)
+            ? Math.Clamp(fx, 0.0, 1.0)
+            : null;
+        double? floatY = settings.Appearance.FloatingNormalizedY is double fy && !double.IsNaN(fy) && !double.IsInfinity(fy)
+            ? Math.Clamp(fy, 0.0, 1.0)
+            : null;
 
         return settings with
         {
@@ -1462,7 +1524,10 @@ public sealed class SceneCoordinator : IDisposable
             {
                 Shape = shape,
                 Vanish = vanish,
-                ScalePercent = Math.Clamp(settings.Appearance.ScalePercent, 50, 150),
+                DockMode = dockMode,
+                FloatingNormalizedX = floatX,
+                FloatingNormalizedY = floatY,
+                ScalePercent = Math.Clamp(settings.Appearance.ScalePercent, 85, 160),
                 MaxIslandWidthDip = Math.Clamp(settings.Appearance.MaxIslandWidthDip, 320, 720),
                 SpectrumBands = Math.Clamp(settings.Appearance.SpectrumBands, 3, 5)
             },
