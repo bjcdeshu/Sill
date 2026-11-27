@@ -6,7 +6,8 @@ using Sill.Overlay.Platform;
 namespace Sill.Overlay;
 
 /// <summary>
-/// Thread-safe Phase 2 Liquid Glass IOverlayController coordinating the Dual-HWND STA visual host.
+/// Thread-safe Liquid Glass IOverlayController coordinating the Dual-HWND STA visual &amp; input host
+/// across Bottom dock, Top dock, and Draggable Floating Pill modes.
 /// </summary>
 public sealed class OverlayController : IOverlayController
 {
@@ -36,6 +37,28 @@ public sealed class OverlayController : IOverlayController
         }
     }
 
+    public IntPtr InputHwnd
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host?.InputHwnd ?? IntPtr.Zero;
+            }
+        }
+    }
+
+    public bool IsInputCaptureActive
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host?.IsInputCaptureActive ?? false;
+            }
+        }
+    }
+
     public string? LastBackdropDiagnostic
     {
         get
@@ -45,6 +68,105 @@ public sealed class OverlayController : IOverlayController
                 return _host?.LastBackdropDiagnostic;
             }
         }
+    }
+
+    public string? LastRenderedCoverHash
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host?.LastRenderedCoverHash;
+            }
+        }
+    }
+
+    public uint ActiveSpectrumColorArgb
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host?.ActiveSpectrumColorArgb ?? 0u;
+            }
+        }
+    }
+
+    public RectPx CurrentIslandScreenBounds
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host?.CurrentIslandScreenBounds ?? new RectPx(0, 0, 0, 0);
+            }
+        }
+    }
+
+    public long LastRenderedSceneRevision
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host?.LastRenderedSceneRevision ?? 0L;
+            }
+        }
+    }
+
+    public void SimulateFloatingDrag(int startScreenX, int startScreenY, int endScreenX, int endScreenY)
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.SimulateFloatingDragOnSta(startScreenX, startScreenY, endScreenX, endScreenY);
+    }
+
+    public void BeginFloatingDragStep(int startScreenX, int startScreenY)
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.BeginFloatingDragStepOnSta(startScreenX, startScreenY);
+    }
+
+    public void MoveFloatingDragStep(int screenX, int screenY)
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.MoveFloatingDragStepOnSta(screenX, screenY);
+    }
+
+    public void EndFloatingDragStep()
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.EndFloatingDragStepOnSta();
+    }
+
+    public void SimulateFloatingRightClick(HotModifiers modifiers = HotModifiers.None)
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.SimulateFloatingRightClickOnSta(modifiers);
     }
 
     public void Start()

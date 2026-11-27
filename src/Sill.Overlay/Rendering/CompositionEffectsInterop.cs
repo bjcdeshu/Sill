@@ -172,33 +172,49 @@ public static unsafe class CompositionEffectsInterop
     }
 
     /// <summary>
-    /// Creates the WinShun restrained Liquid Glass brush:
-    /// HostBackdropBrush -&gt; GaussianBlur(18 DIP, Hard) -&gt; Saturation(1.35x) -&gt; SourceOver Smoky Tint.
-    /// Automatically falls back if DWM already blurs HostBackdropBrush or if OS transparency is disabled.
+    /// Creates the WinShun × Lyricify Liquid Glass brush:
+    /// - When <paramref name="glassBlurEnabled"/> is false or tint alpha is 255 (100% solid black), skips HostBackdropBrush
+    ///   and Gaussian blur completely for zero GPU blur cost (or pure invisible backdrop at 0% alpha).
+    /// - Otherwise builds HostBackdropBrush -&gt; GaussianBlur(18 DIP, Hard) -&gt; Saturation(1.35x) -&gt; SourceOver Smoky Tint.
     /// </summary>
     public static LiquidGlassBrushBundle CreateLiquidGlassBrush(
         Compositor compositor,
         uint smokyTintArgb,
         bool transparencyAllowed,
         float blurSigmaPx = 22.5f,
-        float saturation = IslandGeometryMath.GlassSaturation)
+        float saturation = IslandGeometryMath.GlassSaturation,
+        bool glassBlurEnabled = true)
     {
         ArgumentNullException.ThrowIfNull(compositor);
 
-        Vector4 tintVec = IslandGeometryMath.ArgbToVector4(smokyTintArgb);
+        byte a = (byte)(smokyTintArgb >> 24);
+        byte r = (byte)(smokyTintArgb >> 16);
+        byte g = (byte)(smokyTintArgb >> 8);
+        byte b = (byte)smokyTintArgb;
 
+        // 1. Explicit Acrylic Blur OFF or 100% Solid Classic Black (alpha == 255): zero-cost ColorBrush!
+        if (!glassBlurEnabled || a == 255)
+        {
+            var directColor = Windows.UI.Color.FromArgb(a, r, g, b);
+            return new LiquidGlassBrushBundle(
+                compositor.CreateColorBrush(directColor),
+                HostBackdrop: null,
+                HasLiveHostBackdrop: false,
+                HasGaussianBlurStage: false);
+        }
+
+        // 2. OS Transparency Effects disabled fallback
         if (!transparencyAllowed)
         {
-            byte r = (byte)(smokyTintArgb >> 16);
-            byte g = (byte)(smokyTintArgb >> 8);
-            byte b = (byte)smokyTintArgb;
-            var fallbackColor = Windows.UI.Color.FromArgb(232, r, g, b);
+            var fallbackColor = Windows.UI.Color.FromArgb(Math.Max(a, (byte)232), r, g, b);
             return new LiquidGlassBrushBundle(
                 compositor.CreateColorBrush(fallbackColor),
                 HostBackdrop: null,
                 HasLiveHostBackdrop: false,
                 HasGaussianBlurStage: false);
         }
+
+        Vector4 tintVec = IslandGeometryMath.ArgbToVector4(smokyTintArgb);
 
         CompositionBackdropBrush? hostBackdrop = null;
         try
@@ -294,11 +310,8 @@ public static unsafe class CompositionEffectsInterop
         catch (Exception outerEx)
         {
             hostBackdrop?.Dispose();
-            byte r = (byte)(smokyTintArgb >> 16);
-            byte g = (byte)(smokyTintArgb >> 8);
-            byte b = (byte)smokyTintArgb;
             return new LiquidGlassBrushBundle(
-                compositor.CreateColorBrush(Windows.UI.Color.FromArgb(228, r, g, b)),
+                compositor.CreateColorBrush(Windows.UI.Color.FromArgb(Math.Max(a, (byte)228), r, g, b)),
                 HostBackdrop: null,
                 HasLiveHostBackdrop: false,
                 HasGaussianBlurStage: false,

@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using Sill.Contracts;
+using Sill.Overlay.Geometry;
 
 namespace Sill.Overlay.Interaction;
 
@@ -39,12 +40,12 @@ public readonly record struct HoverMachineDecision(
     RectPx KeepOutBoxScreenPx);
 
 /// <summary>
-/// Anti-flicker adaptive hover-evade &amp; Ctrl+Hover upward transport state machine:
+/// Tri-mode anti-flicker adaptive hover-evade, Ctrl+Hover transport, and Floating lock/unlock state machine:
 /// - High-resolution QPC millisecond clock (zero 15.6ms TickCount64 quantization at 240Hz).
-/// - Adaptive cadence: 0 wakeups when dormant/suppressed, 200ms far (Y &lt; bottom - 240px), 8ms (120Hz) in near-zone.
+/// - Adaptive cadence: 0 wakeups when dormant/suppressed, 200ms far, 8ms (120Hz) in dock/pill near-zone.
 /// - Swept-segment hit test between consecutive samples so fast flicks never skip the island.
-/// - Asymmetric song-wide W_max KeepOut hysteresis (guarded against suppressed frames) + exponential strobe backoff + VK_LBUTTON drag-lock.
-/// - Ctrl+Hover upward summon (held &gt;= 120ms + &gt;= 8px motion, !dragLocked) + immediate unlocked HWND_Input hide &amp; smooth evade on exit.
+/// - Asymmetric song-wide W_max KeepOut hysteresis (edge-anchor-aware in Floating mode) + strobe backoff + drag-lock.
+/// - Unlocked Floating mode keeps HWND_Input active over the pill silhouette without hover-vanishing so users can drag freely.
 /// </summary>
 public sealed class HoverEvadeStateMachine
 {
@@ -77,6 +78,7 @@ public sealed class HoverEvadeStateMachine
 
     private bool _prevMouseButtonDown;
     private double _lastMouseButtonUpMs = -100_000.0;
+    private bool _wasFloatingUnlocked;
 
     private bool _modifierWasHeld;
     private double _modifierDownMs;
@@ -137,11 +139,19 @@ public sealed class HoverEvadeStateMachine
         VanishStyle vanishStyle,
         bool sceneSuppressed,
         bool forceExpandedByScene,
-        RectPx? pendingWiderPillScreenPx = null)
+        RectPx? pendingWiderPillScreenPx = null,
+        IslandDockMode dockMode = IslandDockMode.Bottom,
+        HorizontalGrowthAnchor horizontalAnchor = HorizontalGrowthAnchor.Center,
+        bool isFloatingUnlocked = false)
     {
         double s = dpiScale > 0.25 ? dpiScale : 1.0;
 
-        // Track song-wide W_max monotonically ONLY when unsuppressed (never let suppressed canvas bounds blow up W_max!)
+        // Floating mode always dissolves in place (no physical bezel to slide into)
+        VanishStyle effectiveVanish = dockMode == IslandDockMode.Floating
+            ? VanishStyle.OpticalDissolve
+            : vanishStyle;
+
+        // Track song-wide W_max monotonically ONLY when unsuppressed
         if (!sceneSuppressed && livePillScreenPx.Width > _songWideMaxWidthPx)
         {
             _songWideMaxWidthPx = Math.Min(livePillScreenPx.Width, _maxAllowedWidthPx);
@@ -212,25 +222,12 @@ public sealed class HoverEvadeStateMachine
         bool modifierHoldSatisfied = modifierHeld && (obs.NowMs - _modifierDownMs) >= Math.Max(0, behavior.MiniPlayerHoldMs);
         bool modifierMotionSatisfied = _modifierMaxDisplacementPx >= Math.Max(0, behavior.MiniPlayerMinMovePx);
 
-        // 4. Construct EnterBox E(t) and asymmetric song-wide KeepOutBox K
-        int enterPadX = Math.Max(10, (int)Math.Round(12.0 * s));
-        int enterPadTop = Math.Max(8, (int)Math.Round(10.0 * s));
-        var enterBox = new RectPx(
-            livePillScreenPx.Left - enterPadX,
-            livePillScreenPx.Top - enterPadTop,
-            livePillScreenPx.Right + enterPadX,
-            monitorBoundsPx.Bottom);
-
-        int centerX = monitorBoundsPx.Left + monitorBoundsPx.Width / 2;
-        int keepOutHalfW = _songWideMaxWidthPx / 2 + Math.Max(28, (int)Math.Round(36.0 * s));
-        int keepOutHeight = Math.Max(livePillScreenPx.Height, (int)Math.Round(56.0 * s)) + Math.Max(20, (int)Math.Round(24.0 * s));
-        var keepOutBox = new RectPx(
-            centerX - keepOutHalfW,
-            monitorBoundsPx.Bottom - keepOutHeight,
-            centerX + keepOutHalfW,
-            monitorBoundsPx.Bottom);
+        // 4. Construct tri-mode EnterBox E(t) and edge-aware song-wide KeepOutBox K
+        RectPx enterBox = BuildEnterBox(livePillScreenPx, monitorBoundsPx, dockMode, s);
+        RectPx keepOutBox = BuildKeepOutBox(livePillScreenPx, monitorBoundsPx, dockMode, horizontalAnchor, s);
 
         bool cursorInsideExpandedIsland = expandedIslandScreenPx.Contains(obs.ScreenX, obs.ScreenY);
+        bool inNearZone = IsPointInNearZone(obs.ScreenX, obs.ScreenY, monitorBoundsPx, expandedIslandScreenPx, dockMode);
 
         // 5. Scene suppression immediately enters PausedDormant with 0 wakeups
         if (sceneSuppressed)
@@ -264,35 +261,46 @@ public sealed class HoverEvadeStateMachine
             }
             _prevX = obs.ScreenX;
             _prevY = obs.ScreenY;
-            return BuildDecision(obs, monitorBoundsPx, behavior, enterBox, keepOutBox, cursorActive, forceExpandedByScene: true, cursorInsideExpandedIsland);
+            return BuildDecision(
+                obs, behavior, enterBox, keepOutBox, cursorActive, inNearZone,
+                forceExpandedByScene: true, cursorInsideExpandedIsland, isFloatingUnlocked);
         }
 
-        // Evaluate point & swept-segment hits
+        if (_wasFloatingUnlocked != isFloatingUnlocked)
+        {
+            _wasFloatingUnlocked = isFloatingUnlocked;
+            _prevX = obs.ScreenX;
+            _prevY = obs.ScreenY;
+        }
+
+        // Evaluate point & swept-segment hits (only count swept-segment when cursor crossed enterBox from outside!)
         bool pointInEnter = enterBox.Contains(obs.ScreenX, obs.ScreenY);
-        bool sweptHitEnter = SegmentIntersectsRect(_prevX, _prevY, obs.ScreenX, obs.ScreenY, enterBox);
+        bool sweptHitEnter = !enterBox.Contains(_prevX, _prevY)
+            && SegmentIntersectsRect(_prevX, _prevY, obs.ScreenX, obs.ScreenY, enterBox);
         bool pendingWidthHitsActiveCursor = cursorActive
             && pendingWiderPillScreenPx is { } widerPill
-            && new RectPx(
-                widerPill.Left - enterPadX,
-                widerPill.Top - enterPadTop,
-                widerPill.Right + enterPadX,
-                monitorBoundsPx.Bottom).Contains(obs.ScreenX, obs.ScreenY);
+            && BuildEnterBox(widerPill, monitorBoundsPx, dockMode, s).Contains(obs.ScreenX, obs.ScreenY);
 
-        bool inNearZone = obs.ScreenY >= (monitorBoundsPx.Bottom - NearZoneHeightPx)
-            && obs.ScreenY <= monitorBoundsPx.Bottom + 4
-            && obs.ScreenX >= monitorBoundsPx.Left
-            && obs.ScreenX < monitorBoundsPx.Right;
-
-        // Require !dragLocked so button-drag / release-tail never triggers summon
         bool canSummonNow = modifierHoldSatisfied && modifierMotionSatisfied && !dragLocked && (pointInEnter || sweptHitEnter);
+        bool effectiveHoverHide = behavior.HoverHide && !isFloatingUnlocked;
 
-        int evadeOutMs = vanishStyle == VanishStyle.OpticalDissolve ? DissolveOutDurationMs : SlideOutDurationMs;
-        int recoverInMs = vanishStyle == VanishStyle.OpticalDissolve ? DissolveInDurationMs : SlideInDurationMs;
+        int evadeOutMs = effectiveVanish == VanishStyle.OpticalDissolve ? DissolveOutDurationMs : SlideOutDurationMs;
+        int recoverInMs = effectiveVanish == VanishStyle.OpticalDissolve ? DissolveInDurationMs : SlideInDurationMs;
+
+        // If unlocked floating mode was just activated while hidden/evading, immediately reveal so the user can drag it!
+        if (isFloatingUnlocked && _state is OverlayInteractionState.PausedDormant or OverlayInteractionState.EvadingOut or OverlayInteractionState.GhostClickThrough or OverlayInteractionState.RecoveringIn)
+        {
+            _state = OverlayInteractionState.DockedActive;
+            _transitionStartProgress = 0.0f;
+            _stateEnteredMs = obs.NowMs;
+            _enterHoverSinceMs = null;
+            _outsideKeepOutSinceMs = null;
+        }
 
         // Wake from PausedDormant
         if (_state == OverlayInteractionState.PausedDormant)
         {
-            if (behavior.HoverHide && cursorActive && keepOutBox.Contains(obs.ScreenX, obs.ScreenY))
+            if (effectiveHoverHide && cursorActive && keepOutBox.Contains(obs.ScreenX, obs.ScreenY))
             {
                 _state = OverlayInteractionState.GhostClickThrough;
                 _transitionStartProgress = 1.0f;
@@ -324,7 +332,7 @@ public sealed class HoverEvadeStateMachine
                     break;
                 }
 
-                if (behavior.HoverHide && cursorActive && (pointInEnter || sweptHitEnter || pendingWidthHitsActiveCursor))
+                if (effectiveHoverHide && cursorActive && (pointInEnter || sweptHitEnter || pendingWidthHitsActiveCursor))
                 {
                     if (behavior.HoverEnterDelayMs <= 0)
                     {
@@ -350,7 +358,7 @@ public sealed class HoverEvadeStateMachine
             {
                 if (dragLocked || !modifierHeld || !inNearZone)
                 {
-                    if (behavior.HoverHide && cursorActive && pointInEnter && !modifierHeld)
+                    if (effectiveHoverHide && cursorActive && pointInEnter && !modifierHeld)
                     {
                         StartEvadeOut(obs.NowMs, currentVanishProgress: 0.0f);
                     }
@@ -390,7 +398,7 @@ public sealed class HoverEvadeStateMachine
 
             case OverlayInteractionState.GhostClickThrough:
             {
-                if (!behavior.HoverHide)
+                if (!effectiveHoverHide)
                 {
                     StartRecoverIn(obs.NowMs, currentVanishProgress: 1.0f);
                     break;
@@ -428,9 +436,8 @@ public sealed class HoverEvadeStateMachine
                 }
 
                 float curProgress = EvaluateVanishProgress(obs.NowMs, evadeOutMs, recoverInMs);
-                if (behavior.HoverHide && cursorActive && (pointInEnter || sweptHitEnter))
+                if (effectiveHoverHide && cursorActive && (pointInEnter || sweptHitEnter))
                 {
-                    // Interrupt smoothly from current mid-flight value
                     StartEvadeOut(obs.NowMs, currentVanishProgress: curProgress);
                     break;
                 }
@@ -452,8 +459,6 @@ public sealed class HoverEvadeStateMachine
                 }
                 else
                 {
-                    // Unlocked expansion: immediately clear hover latch & hide HWND_Input once cursor leaves expanded island
-                    // (allowing a brief 90ms approach grace only if Ctrl is still held inside EnterBox before first entering expandedIslandScreenPx)
                     bool stillApproachingFromRim = !_hasEnteredExpandedIsland
                         && modifierHeld
                         && !obs.MouseButtonDown
@@ -462,7 +467,7 @@ public sealed class HoverEvadeStateMachine
 
                     if (!stillApproachingFromRim)
                     {
-                        ExitExpanded(obs.NowMs, behavior.HoverHide && cursorActive && keepOutBox.Contains(obs.ScreenX, obs.ScreenY));
+                        ExitExpanded(obs.NowMs, effectiveHoverHide && cursorActive && keepOutBox.Contains(obs.ScreenX, obs.ScreenY));
                     }
                 }
                 break;
@@ -471,32 +476,40 @@ public sealed class HoverEvadeStateMachine
 
         _prevX = obs.ScreenX;
         _prevY = obs.ScreenY;
-        return BuildDecision(obs, monitorBoundsPx, behavior, enterBox, keepOutBox, cursorActive, forceExpandedByScene: false, cursorInsideExpandedIsland);
+        return BuildDecision(
+            obs, behavior, enterBox, keepOutBox, cursorActive, inNearZone,
+            forceExpandedByScene: false, cursorInsideExpandedIsland, isFloatingUnlocked);
     }
 
     public HoverVanishVisualSample EvaluateVisualSample(
         double nowMs,
         VanishStyle style,
         float islandHeightPx,
-        double dpiScale)
+        double dpiScale,
+        IslandDockMode dockMode = IslandDockMode.Bottom)
     {
-        int evadeOutMs = style == VanishStyle.OpticalDissolve ? DissolveOutDurationMs : SlideOutDurationMs;
-        int recoverInMs = style == VanishStyle.OpticalDissolve ? DissolveInDurationMs : SlideInDurationMs;
+        VanishStyle effectiveStyle = dockMode == IslandDockMode.Floating
+            ? VanishStyle.OpticalDissolve
+            : style;
+
+        int evadeOutMs = effectiveStyle == VanishStyle.OpticalDissolve ? DissolveOutDurationMs : SlideOutDurationMs;
+        int recoverInMs = effectiveStyle == VanishStyle.OpticalDissolve ? DissolveInDurationMs : SlideInDurationMs;
 
         float p = EvaluateVanishProgress(nowMs, evadeOutMs, recoverInMs);
         float rimBoost = _state == OverlayInteractionState.SummonArmed ? 1.65f : 1.0f;
 
-        if (style == VanishStyle.OpticalDissolve)
+        if (effectiveStyle == VanishStyle.OpticalDissolve)
         {
             float opacity = Math.Clamp(1.0f - p, 0.0f, 1.0f);
-            float scale = 1.0f - 0.018f * p; // 1.0 -> 0.982 about BottomCenter
+            float scale = 1.0f - 0.018f * p; // 1.0 -> 0.982 about dock/floating anchor pivot
             return new HoverVanishVisualSample(0.0f, opacity, scale, rimBoost);
         }
         else
         {
-            // SlideIntoBezel: zero-overshoot downward retraction into Y = 1440 bezel
+            // SlideIntoBezel: downward (+Y) into bottom bezel on Bottom dock; upward (-Y) into top bezel on Top dock!
             float fullSlidePx = islandHeightPx + (float)(5.0 * Math.Max(1.0, dpiScale));
-            float translateY = fullSlidePx * p;
+            float direction = dockMode == IslandDockMode.Top ? -1.0f : 1.0f;
+            float translateY = direction * fullSlidePx * p;
             float opacity = _state == OverlayInteractionState.GhostClickThrough || p >= 0.995f
                 ? 0.0f
                 : Math.Clamp(1.0f - 0.88f * p, 0.0f, 1.0f);
@@ -519,6 +532,120 @@ public sealed class HoverEvadeStateMachine
         return Math.Min(baseForBackoff * (1 << shift), 2000);
     }
 
+    private static RectPx BuildEnterBox(RectPx pillScreenPx, RectPx monitorBoundsPx, IslandDockMode dockMode, double dpiScale)
+    {
+        int enterPadX = Math.Max(10, (int)Math.Round(12.0 * dpiScale));
+        int enterPadY = Math.Max(8, (int)Math.Round(10.0 * dpiScale));
+
+        return dockMode switch
+        {
+            IslandDockMode.Top => new RectPx(
+                pillScreenPx.Left - enterPadX,
+                monitorBoundsPx.Top,
+                pillScreenPx.Right + enterPadX,
+                pillScreenPx.Bottom + enterPadY),
+            IslandDockMode.Floating => new RectPx(
+                pillScreenPx.Left - enterPadX,
+                pillScreenPx.Top - enterPadY,
+                pillScreenPx.Right + enterPadX,
+                pillScreenPx.Bottom + enterPadY),
+            _ => new RectPx(
+                pillScreenPx.Left - enterPadX,
+                pillScreenPx.Top - enterPadY,
+                pillScreenPx.Right + enterPadX,
+                monitorBoundsPx.Bottom)
+        };
+    }
+
+    private RectPx BuildKeepOutBox(
+        RectPx livePillScreenPx,
+        RectPx monitorBoundsPx,
+        IslandDockMode dockMode,
+        HorizontalGrowthAnchor horizontalAnchor,
+        double dpiScale)
+    {
+        int padX = Math.Max(28, (int)Math.Round(36.0 * dpiScale));
+        int padY = Math.Max(20, (int)Math.Round(24.0 * dpiScale));
+        int keepOutHeight = Math.Max(livePillScreenPx.Height, (int)Math.Round(56.0 * dpiScale)) + padY;
+
+        if (dockMode == IslandDockMode.Floating)
+        {
+            int left;
+            int right;
+            switch (horizontalAnchor)
+            {
+                case HorizontalGrowthAnchor.Left:
+                    left = livePillScreenPx.Left - padX;
+                    right = livePillScreenPx.Left + _songWideMaxWidthPx + padX;
+                    break;
+                case HorizontalGrowthAnchor.Right:
+                    left = livePillScreenPx.Right - _songWideMaxWidthPx - padX;
+                    right = livePillScreenPx.Right + padX;
+                    break;
+                default:
+                {
+                    int cx = (livePillScreenPx.Left + livePillScreenPx.Right) / 2;
+                    int halfW = _songWideMaxWidthPx / 2 + padX;
+                    left = cx - halfW;
+                    right = cx + halfW;
+                    break;
+                }
+            }
+
+            return new RectPx(
+                Math.Max(monitorBoundsPx.Left - 8, left),
+                Math.Max(monitorBoundsPx.Top - 8, livePillScreenPx.Top - padY),
+                Math.Min(monitorBoundsPx.Right + 8, right),
+                Math.Min(monitorBoundsPx.Bottom + 8, livePillScreenPx.Bottom + padY));
+        }
+
+        int centerX = monitorBoundsPx.Left + monitorBoundsPx.Width / 2;
+        int keepOutHalfW = _songWideMaxWidthPx / 2 + padX;
+
+        if (dockMode == IslandDockMode.Top)
+        {
+            return new RectPx(
+                centerX - keepOutHalfW,
+                monitorBoundsPx.Top,
+                centerX + keepOutHalfW,
+                monitorBoundsPx.Top + keepOutHeight);
+        }
+
+        return new RectPx(
+            centerX - keepOutHalfW,
+            monitorBoundsPx.Bottom - keepOutHeight,
+            centerX + keepOutHalfW,
+            monitorBoundsPx.Bottom);
+    }
+
+    private static bool IsPointInNearZone(
+        int screenX,
+        int screenY,
+        RectPx monitorBoundsPx,
+        RectPx expandedIslandScreenPx,
+        IslandDockMode dockMode)
+    {
+        switch (dockMode)
+        {
+            case IslandDockMode.Top:
+                return screenY >= monitorBoundsPx.Top - 8
+                    && screenY <= monitorBoundsPx.Top + NearZoneHeightPx
+                    && screenX >= monitorBoundsPx.Left
+                    && screenX < monitorBoundsPx.Right;
+
+            case IslandDockMode.Floating:
+                return expandedIslandScreenPx
+                    .Inflate(NearZoneHeightPx, NearZoneHeightPx)
+                    .Contains(screenX, screenY);
+
+            default:
+                return screenY >= (monitorBoundsPx.Bottom - NearZoneHeightPx)
+                    && screenY <= monitorBoundsPx.Bottom + 8
+                    && screenX >= monitorBoundsPx.Left
+                    && screenX < monitorBoundsPx.Right;
+        }
+    }
+
     private float EvaluateVanishProgress(double nowMs, int evadeOutMs, int recoverInMs)
     {
         switch (_state)
@@ -535,7 +662,6 @@ public sealed class HoverEvadeStateMachine
             case OverlayInteractionState.EvadingOut:
             {
                 float t = evadeOutMs <= 0 ? 1.0f : (float)Math.Clamp((nowMs - _stateEnteredMs) / evadeOutMs, 0.0, 1.0);
-                // Smooth acceleration into bezel: cubic-bezier(0.32, 0, 0.24, 1) approximation (zero bounce)
                 float eased = EvaluateCubicBezierY(t, 0.32f, 0.0f, 0.24f, 1.0f);
                 return _transitionStartProgress + (1.0f - _transitionStartProgress) * eased;
             }
@@ -543,7 +669,6 @@ public sealed class HoverEvadeStateMachine
             case OverlayInteractionState.RecoveringIn:
             {
                 float t = recoverInMs <= 0 ? 1.0f : (float)Math.Clamp((nowMs - _stateEnteredMs) / recoverInMs, 0.0, 1.0);
-                // Critically-damped / OutCubic zero-overshoot restore: cubic-bezier(0.22, 1.0, 0.36, 1.0)
                 float eased = EvaluateCubicBezierY(t, 0.22f, 1.0f, 0.36f, 1.0f);
                 return _transitionStartProgress * (1.0f - eased);
             }
@@ -588,7 +713,6 @@ public sealed class HoverEvadeStateMachine
         _hasEnteredExpandedIsland = false;
         if (cursorInsideKeepOut)
         {
-            // Smoothly evade out from visible state instead of snapping straight to invisible GhostClickThrough
             StartEvadeOut(nowMs, currentVanishProgress: 0.0f);
         }
         else
@@ -609,25 +733,29 @@ public sealed class HoverEvadeStateMachine
 
     private HoverMachineDecision BuildDecision(
         in CursorObservation obs,
-        RectPx monitorBoundsPx,
         BehaviorSettings behavior,
         RectPx enterBox,
         RectPx keepOutBox,
         bool cursorActive,
+        bool inNearZone,
         bool forceExpandedByScene,
-        bool cursorInsideExpandedIsland)
+        bool cursorInsideExpandedIsland,
+        bool isFloatingUnlocked)
     {
         bool isExpanded = _state == OverlayInteractionState.MiniPlayerExpanded;
         bool isHoverHidden = _state is OverlayInteractionState.EvadingOut or OverlayInteractionState.GhostClickThrough;
-        // Show HWND_Input ONLY while cursor is inside the expanded island rect or InteractiveLocked / forceExpandedByScene
-        bool shouldShowInput = isExpanded && (forceExpandedByScene || cursorInsideExpandedIsland);
+
+        // Show HWND_Input when:
+        // 1) Floating pill is unlocked (draggable anywhere via MA_NOACTIVATE), OR
+        // 2) Transport bar is expanded and cursor is inside expanded island (or InteractiveLocked / forceExpandedByScene)
+        bool shouldShowInput = isFloatingUnlocked || (isExpanded && (forceExpandedByScene || cursorInsideExpandedIsland));
 
         int pollMs;
         if (_state == OverlayInteractionState.PausedDormant)
         {
             pollMs = 0;
         }
-        else if (!behavior.HoverHide && behavior.MiniPlayerModifier == HotModifiers.None && !isExpanded)
+        else if (!behavior.HoverHide && behavior.MiniPlayerModifier == HotModifiers.None && !isExpanded && !isFloatingUnlocked)
         {
             pollMs = 0;
         }
@@ -635,15 +763,15 @@ public sealed class HoverEvadeStateMachine
         {
             pollMs = NearPollIntervalMs; // 8ms (120Hz)
         }
-        else if (obs.ScreenY >= monitorBoundsPx.Bottom - NearZoneHeightPx && obs.ScreenY <= monitorBoundsPx.Bottom + 8)
+        else if (inNearZone)
         {
             pollMs = (_state == OverlayInteractionState.GhostClickThrough && !cursorActive)
                 ? RestingGhostPollIntervalMs
-                : NearPollIntervalMs; // 8ms (120Hz) in bottom near-zone
+                : NearPollIntervalMs; // 8ms (120Hz) in near-zone
         }
         else
         {
-            pollMs = FarPollIntervalMs; // 200ms when cursor far (Y < bottom - 240px)
+            pollMs = FarPollIntervalMs; // 200ms when cursor far
         }
 
         return new HoverMachineDecision(
