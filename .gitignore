@@ -1,0 +1,18 @@
+# Portable local toolchain & build outputs
+.tools/
+**/bin/
+**/obj/
+dist/
+artifacts/
+scratch/
+TestResults/
+*.binlog
+*.user
+*.suo
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.vs/
+.idea/
+Thumbs.db

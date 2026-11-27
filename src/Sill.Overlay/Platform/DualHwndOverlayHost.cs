@@ -1,0 +1,1623 @@
+#nullable enable
+using System;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Sill.Contracts;
+using Sill.Overlay.Geometry;
+using Sill.Overlay.Interaction;
+using Sill.Overlay.Karaoke;
+using Sill.Overlay.Rendering;
+
+namespace Sill.Overlay.Platform;
+
+/// <summary>
+/// Owns the dedicated STA message/composition thread + DispatcherQueueController,
+/// permanently click-through HWND_Visual (0.0ms WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP),
+/// zero-focus-steal MA_NOACTIVATE HWND_Input (shown ONLY over the settled expanded upward transport bar),
+/// and QPC-driven adaptive waitable timer loop with automatic D3D/D2D fault recovery.
+/// </summary>
+internal sealed unsafe class DualHwndOverlayHost : IDisposable
+{
+    private const uint WS_POPUP = 0x80000000;
+    private const uint WS_EX_TOPMOST = 0x00000008;
+    private const uint WS_EX_TRANSPARENT = 0x00000020;
+    private const uint WS_EX_TOOLWINDOW = 0x00000080;
+    private const uint WS_EX_LAYERED = 0x00080000;
+    private const uint WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
+    private const uint WS_EX_NOACTIVATE = 0x08000000;
+
+    private const int SW_HIDE = 0;
+    private const int SW_SHOWNOACTIVATE = 4;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
+
+    private const uint WM_ERASEBKGND = 0x0014;
+    private const uint WM_MOUSEACTIVATE = 0x0021;
+    private const uint WM_NCHITTEST = 0x0084;
+    private const uint WM_DISPLAYCHANGE = 0x007E;
+    private const uint WM_MOUSEMOVE = 0x0200;
+    private const uint WM_LBUTTONDOWN = 0x0201;
+    private const uint WM_LBUTTONUP = 0x0202;
+    private const uint WM_MOUSELEAVE = 0x02A3;
+    private const uint WM_DPICHANGED = 0x02E0;
+    private const uint WM_APP_WAKE = 0x8001;
+    private const uint WM_APP_SHUTDOWN = 0x8002;
+
+    private const int MA_NOACTIVATE = 3;
+    private const int HTTRANSPARENT = -1;
+    private const int HTCLIENT = 1;
+    private const int GWLP_USERDATA = -21;
+
+    private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+    private const int DWMWA_USE_HOSTBACKDROPBRUSH = 17;
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWA_BORDER_COLOR = 34;
+    private const int DWMWCP_DONOTROUND = 1;
+    private const uint DWMWA_COLOR_NONE = 0xFFFFFFFE;
+
+    private const uint QS_ALLINPUT = 0x04FF;
+    private const uint MWMO_INPUTAVAILABLE = 0x0004;
+    private const uint WAIT_OBJECT_0 = 0x00000000;
+    private const uint PM_REMOVE = 0x0001;
+    private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+    private const uint TIMER_ALL_ACCESS = 0x001F0003;
+    private const uint ULW_ALPHA = 0x00000002;
+    private const uint LWA_ALPHA = 0x00000002;
+    private const byte AC_SRC_OVER = 0x00;
+    private const byte AC_SRC_ALPHA = 0x01;
+    private const uint TME_LEAVE = 0x00000002;
+
+    private const int VK_LBUTTON = 0x01;
+    private const int VK_RBUTTON = 0x02;
+    private const int VK_MBUTTON = 0x04;
+    private const int VK_SHIFT = 0x10;
+    private const int VK_CONTROL = 0x11;
+    private const int VK_MENU = 0x12;
+    private const int VK_LWIN = 0x5B;
+    private const int VK_RWIN = 0x5C;
+
+    private static readonly object s_classRegLock = new();
+    private static bool s_classesRegistered;
+    private const string VisualClassName = "SillOverlayVisualHostWnd";
+    private const string InputClassName = "SillOverlayInputProxyWnd";
+
+    private readonly Action<AppCommand> _onCommand;
+    private readonly Action<OverlayActivity> _onActivity;
+    private readonly bool _offscreenHeadlessMode;
+    private readonly ManualResetEventSlim _startedGate = new(false);
+
+    private Thread? _staThread;
+    private GCHandle _selfHandle;
+    private volatile IntPtr _hwndVisual;
+    private IntPtr _hwndInput;
+    private IntPtr _dqController;
+    private IntPtr _waitableTimer;
+
+    private OverlayScene? _pendingScene;
+    private SpectrumFrame? _pendingSpectrum;
+    private int _wakePosted;
+    private volatile bool _disposed;
+    private Exception? _startupError;
+    private volatile string? _lastRuntimeFault;
+    private int _consecutiveRenderFaults;
+
+    // STA-thread state
+    private OverlayScene? _activeScene;
+    private SpectrumFrame _latestSpectrum = SpectrumFrame.Silent();
+    private readonly HoverEvadeStateMachine _hoverMachine = new();
+    private readonly OverlayVisualRenderer _renderer = new();
+
+    private RectPx _currentCanvasBounds = new(0, 0, 0, 0);
+    private bool _visualWindowShown;
+    private bool _inputWindowShown;
+    private RectPx _currentInputBounds = new(0, 0, 0, 0);
+    private bool _trackingInputMouseLeave;
+    private TransportButtonKind _hoveredButton;
+    private TransportButtonKind _pressedButton;
+
+    // Throttled QPC cursor polling, 240Hz deadline & latched expanded width state
+    private long _nextCursorPollQpc;
+    private long _next240HzFrameQpc;
+    private bool _forceImmediateCursorPoll = true;
+    private CursorObservation _lastCursorObs;
+    private HoverMachineDecision _lastDecision;
+    private bool _hasLastDecision;
+
+    private bool _wasMiniPlayerExpanded;
+    private double _latchedExpandedDesiredWidthPx;
+    private IslandLayoutMetrics? _cachedPassiveLayout;
+    private PassiveLayoutCacheKey _cachedPassiveKey;
+    private IslandLayoutMetrics? _cachedExpandedLayout;
+    private PassiveLayoutCacheKey _cachedExpandedKey;
+
+    private string? _lastTrackKey;
+    private LyricDocument? _lastLyricDocRef;
+    private double _lastMonitorScale;
+    private int _lastMaxIslandWidthDip;
+    private int _trackSequenceCounter;
+    private int _currentTrackDriftPx;
+    private OverlayActivity _lastReportedActivity = new(false, false, false, false);
+
+    private readonly record struct PassiveLayoutCacheKey(
+        RectPx MonitorBounds,
+        uint Dpi,
+        AppearanceSettings Appearance,
+        int DesiredWidthHalfPx,
+        bool IsExpanded,
+        bool HasSecondLine,
+        bool CompactMode,
+        int DriftOffsetPx,
+        bool HeadlessRelocated);
+
+    public DualHwndOverlayHost(
+        Action<AppCommand> onCommand,
+        Action<OverlayActivity> onActivity,
+        bool offscreenHeadlessMode = false)
+    {
+        _onCommand = onCommand;
+        _onActivity = onActivity;
+        _offscreenHeadlessMode = offscreenHeadlessMode;
+    }
+
+    public IntPtr VisualHwnd => _hwndVisual;
+    public string? LastBackdropDiagnostic => _lastRuntimeFault ?? _renderer.LastBackdropDiagnostic;
+
+    public void Start()
+    {
+        if (_staThread is not null) return;
+
+        _selfHandle = GCHandle.Alloc(this);
+        _staThread = new Thread(StaThreadMain)
+        {
+            Name = "Sill.Overlay.VisualSTA",
+            IsBackground = true,
+            Priority = ThreadPriority.AboveNormal
+        };
+        _staThread.SetApartmentState(ApartmentState.STA);
+        _staThread.Start();
+
+        if (!_startedGate.Wait(TimeSpan.FromSeconds(10)))
+        {
+            Dispose();
+            throw new TimeoutException("Timed out waiting for Dual-HWND Overlay STA host to initialize.");
+        }
+
+        if (_startupError is not null)
+        {
+            Exception err = _startupError;
+            Dispose();
+            throw new InvalidOperationException("Failed to initialize Dual-HWND Overlay STA host.", err);
+        }
+    }
+
+    public void PostScene(OverlayScene scene)
+    {
+        if (_disposed) return;
+        Interlocked.Exchange(ref _pendingScene, scene);
+        SignalStaWake();
+    }
+
+    public void PostSpectrum(SpectrumFrame frame)
+    {
+        if (_disposed) return;
+        Interlocked.Exchange(ref _pendingSpectrum, frame);
+        SignalStaWake();
+    }
+
+    private void SignalStaWake()
+    {
+        IntPtr hwnd = _hwndVisual;
+        if (hwnd != IntPtr.Zero && Interlocked.CompareExchange(ref _wakePosted, 1, 0) == 0)
+        {
+            PostMessageW(hwnd, WM_APP_WAKE, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
+    private static double GetNowMsQpc(long qpcTimestamp) =>
+        qpcTimestamp * 1000.0 / Stopwatch.Frequency;
+
+    private void StaThreadMain()
+    {
+        try
+        {
+            EnsureWindowClassesRegistered();
+
+            var dqOpts = new DispatcherQueueOptions
+            {
+                dwSize = Marshal.SizeOf<DispatcherQueueOptions>(),
+                threadType = 2,    // DQTYPE_THREAD_CURRENT
+                apartmentType = 2  // DQTAT_COM_STA
+            };
+            Marshal.ThrowExceptionForHR(CreateDispatcherQueueController(dqOpts, out _dqController));
+
+            _waitableTimer = CreateWaitableTimerExW(IntPtr.Zero, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (_waitableTimer == IntPtr.Zero)
+            {
+                _waitableTimer = CreateWaitableTimerW(IntPtr.Zero, false, null);
+            }
+
+            MonitorDescriptor initialMon = EnvironmentSnapshot.Default.TargetMonitor!;
+            _currentCanvasBounds = _offscreenHeadlessMode
+                ? new RectPx(-32000, -32000, -32000 + 960, -32000 + 220)
+                : IslandGeometryMath.ComputeFixedCanvasBounds(initialMon, 720);
+
+            IntPtr hInstance = GetModuleHandleW(null);
+            IntPtr selfPtr = GCHandle.ToIntPtr(_selfHandle);
+
+            // 1. Create HWND_Visual (permanently click-through at 0.0ms)
+            uint visualExStyle =
+                WS_EX_TOOLWINDOW |
+                WS_EX_NOACTIVATE |
+                WS_EX_TOPMOST |
+                WS_EX_TRANSPARENT |
+                WS_EX_LAYERED |
+                WS_EX_NOREDIRECTIONBITMAP;
+
+            _hwndVisual = CreateWindowExW(
+                visualExStyle,
+                VisualClassName,
+                "Sill Liquid Glass Overlay",
+                WS_POPUP,
+                _currentCanvasBounds.Left,
+                _currentCanvasBounds.Top,
+                _currentCanvasBounds.Width,
+                _currentCanvasBounds.Height,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                hInstance,
+                IntPtr.Zero);
+
+            if (_hwndVisual == IntPtr.Zero)
+            {
+                throw new InvalidOperationException($"CreateWindowExW(HWND_Visual) failed: {Marshal.GetLastWin32Error()}");
+            }
+
+            // Explicitly initialize win32k layered window alpha state alongside WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP
+            SetLayeredWindowAttributes(_hwndVisual, 0, 255, LWA_ALPHA);
+            SetWindowLongPtrW(_hwndVisual, GWLP_USERDATA, selfPtr);
+            ApplyNonRudeDwmAttributes(_hwndVisual, enableHostBackdrop: true);
+
+            // 2. Create owned zero-activate HWND_Input (hidden 99.9% of the time)
+            uint inputExStyle =
+                WS_EX_TOOLWINDOW |
+                WS_EX_NOACTIVATE |
+                WS_EX_TOPMOST |
+                WS_EX_LAYERED;
+
+            _hwndInput = CreateWindowExW(
+                inputExStyle,
+                InputClassName,
+                "Sill Transport Input Proxy",
+                WS_POPUP,
+                -32000,
+                -32000,
+                32,
+                32,
+                _hwndVisual,
+                IntPtr.Zero,
+                hInstance,
+                IntPtr.Zero);
+
+            if (_hwndInput == IntPtr.Zero)
+            {
+                throw new InvalidOperationException($"CreateWindowExW(HWND_Input) failed: {Marshal.GetLastWin32Error()}");
+            }
+
+            SetWindowLongPtrW(_hwndInput, GWLP_USERDATA, selfPtr);
+            ApplyNonRudeDwmAttributes(_hwndInput, enableHostBackdrop: false);
+
+            // 3. Initialize DirectComposition + Direct2D1 + DirectWrite RWBG WOLED visual tree
+            _renderer.Initialize(_hwndVisual, _currentCanvasBounds.Width, _currentCanvasBounds.Height);
+
+            _lastReportedActivity = new OverlayActivity(
+                IsVisible: false,
+                WantsSpectrum: false,
+                IsHoverHidden: false,
+                HasLiveHostBackdrop: _renderer.HasLiveHostBackdrop);
+            _onActivity(_lastReportedActivity);
+
+            _startedGate.Set();
+
+            // 4. High-efficiency adaptive message & waitable-timer pump (0 wakeups when dormant/suppressed)
+            RunStaMessageLoop();
+        }
+        catch (Exception ex)
+        {
+            _startupError = ex;
+            _startedGate.Set();
+        }
+        finally
+        {
+            CleanupOnStaThread();
+        }
+    }
+
+    private void RunStaMessageLoop()
+    {
+        bool running = true;
+        IntPtr timerHandle = _waitableTimer;
+
+        while (running && !_disposed)
+        {
+            while (PeekMessageW(out NativeMsg msg, IntPtr.Zero, 0, 0, PM_REMOVE))
+            {
+                if (msg.message == WM_APP_SHUTDOWN || msg.message == 0x0012 /* WM_QUIT */)
+                {
+                    running = false;
+                    break;
+                }
+
+                TranslateMessage(ref msg);
+                DispatchMessageW(ref msg);
+            }
+
+            if (!running || _disposed) break;
+
+            int nextWakeMs;
+            try
+            {
+                nextWakeMs = StepAndPresentFrame();
+                if (_consecutiveRenderFaults > 0)
+                {
+                    _consecutiveRenderFaults = 0;
+                    _lastRuntimeFault = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                // Fault-isolated STA recovery: never let transient D2DERR_RECREATE_TARGET / DXGI_ERROR_DEVICE_REMOVED kill the overlay thread!
+                _consecutiveRenderFaults++;
+                _lastRuntimeFault = $"Overlay frame fault (#{_consecutiveRenderFaults}): {ex.GetType().Name}: {ex.Message}";
+                HideBothWindows();
+                EmitActivityIfChanged(new OverlayActivity(false, false, false, false));
+
+                if (_hwndVisual != IntPtr.Zero && !_disposed)
+                {
+                    try
+                    {
+                        _renderer.Initialize(
+                            _hwndVisual,
+                            Math.Max(64, _currentCanvasBounds.Width),
+                            Math.Max(32, _currentCanvasBounds.Height));
+                    }
+                    catch (Exception reinitEx)
+                    {
+                        _lastRuntimeFault = $"Overlay reinit fault (#{_consecutiveRenderFaults}): {reinitEx.GetType().Name}: {reinitEx.Message}";
+                    }
+                }
+
+                EmitActivityIfChanged(new OverlayActivity(false, false, false, _renderer.HasLiveHostBackdrop));
+                int backoffShift = Math.Min(_consecutiveRenderFaults - 1, 3);
+                nextWakeMs = Math.Min(250 * (1 << backoffShift), 2000); // 250ms -> 500ms -> 1000ms -> 2000ms
+            }
+
+            if (timerHandle != IntPtr.Zero)
+            {
+                if (nextWakeMs <= 0)
+                {
+                    _next240HzFrameQpc = 0;
+                    if (Volatile.Read(ref _pendingScene) is not null)
+                    {
+                        continue;
+                    }
+                    // Zero wakeups when paused/hidden/suppressed! Sleep infinitely until PostMessage wakes us.
+                    CancelWaitableTimer(timerHandle);
+                    _ = MsgWaitForMultipleObjectsEx(0, null, uint.MaxValue, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+                else
+                {
+                    long dueTime100Ns;
+                    if (nextWakeMs == 4)
+                    {
+                        // Phase-accurate 240Hz (4.1667ms) accumulated QPC deadline: preserve pending deadline on early message wakes
+                        long periodTicks = Math.Max(1L, (long)Math.Round(Stopwatch.Frequency / 240.0));
+                        long afterRenderQpc = Stopwatch.GetTimestamp();
+                        if (_next240HzFrameQpc <= 0)
+                        {
+                            _next240HzFrameQpc = afterRenderQpc + periodTicks;
+                        }
+                        else if (afterRenderQpc >= _next240HzFrameQpc)
+                        {
+                            long missed = (afterRenderQpc - _next240HzFrameQpc) / periodTicks + 1L;
+                            _next240HzFrameQpc += missed * periodTicks;
+                        }
+
+                        long remTicks = Math.Max(0L, _next240HzFrameQpc - afterRenderQpc);
+                        long rem100Ns = remTicks * 10_000_000L / Stopwatch.Frequency;
+                        dueTime100Ns = -Math.Clamp(rem100Ns, 2_000L, 50_000L);
+                    }
+                    else
+                    {
+                        _next240HzFrameQpc = 0;
+                        dueTime100Ns = -10_000L * Math.Clamp(nextWakeMs, 4, 2000);
+                    }
+
+                    SetWaitableTimer(timerHandle, ref dueTime100Ns, 0, IntPtr.Zero, IntPtr.Zero, false);
+                    uint waitRes = MsgWaitForMultipleObjectsEx(1, &timerHandle, uint.MaxValue, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (waitRes == WAIT_OBJECT_0)
+                    {
+                        continue;
+                    }
+                }
+            }
+            else
+            {
+                uint waitMs = nextWakeMs <= 0 ? uint.MaxValue : (uint)nextWakeMs;
+                _ = MsgWaitForMultipleObjectsEx(0, null, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+    }
+
+    private int StepAndPresentFrame()
+    {
+        Interlocked.Exchange(ref _wakePosted, 0);
+
+        SpectrumFrame? newSpec = Interlocked.Exchange(ref _pendingSpectrum, null);
+        if (newSpec is not null)
+        {
+            _latestSpectrum = newSpec;
+        }
+
+        OverlayScene? newScene = Interlocked.Exchange(ref _pendingScene, null);
+        if (newScene is not null)
+        {
+            OnNewSceneArrived(newScene);
+            _forceImmediateCursorPoll = true;
+        }
+
+        if (_activeScene is null)
+        {
+            HideBothWindows();
+            EmitActivityIfChanged(new OverlayActivity(false, false, false, _renderer.HasLiveHostBackdrop));
+            return 0; // 0 wakeups until scene arrives
+        }
+
+        // Recover D3D11/D2D1 seamlessly if GPU driver reset occurred
+        if (_renderer.IsDeviceLost() && _hwndVisual != IntPtr.Zero)
+        {
+            _renderer.Initialize(_hwndVisual, _currentCanvasBounds.Width, _currentCanvasBounds.Height);
+        }
+
+        OverlayScene scene = _activeScene;
+        MonitorDescriptor monitor = ResolveTargetMonitor(scene.Environment);
+
+        // Update fixed canvas HWND position ONLY if monitor bounds, DPI, or MaxIslandWidthDip actually changed
+        if (!_offscreenHeadlessMode)
+        {
+            RectPx desiredCanvas = IslandGeometryMath.ComputeFixedCanvasBounds(monitor, scene.Settings.Appearance.MaxIslandWidthDip);
+            if (desiredCanvas != _currentCanvasBounds)
+            {
+                _currentCanvasBounds = desiredCanvas;
+                SetWindowPos(
+                    _hwndVisual,
+                    HWND_TOPMOST,
+                    desiredCanvas.Left,
+                    desiredCanvas.Top,
+                    desiredCanvas.Width,
+                    desiredCanvas.Height,
+                    SWP_NOACTIVATE);
+                _renderer.UpdateCanvasSize(desiredCanvas.Width, desiredCanvas.Height);
+                _forceImmediateCursorPoll = true;
+            }
+        }
+
+        long nowQpc = Stopwatch.GetTimestamp();
+        double nowMs = GetNowMsQpc(nowQpc);
+
+        // Evaluate automatic pause dim/compact/hide timing if media clock is paused
+        bool autoDimPaused = false;
+        bool autoHidePaused = false;
+        bool autoCompactPaused = false;
+        int nextPauseBoundaryMs = 0;
+
+        if (scene.Media.Clock.State == PlayState.Paused && !scene.MiniPlayerExpanded && !scene.InteractiveLocked)
+        {
+            double pausedMs = Math.Max(0.0, (nowQpc - scene.Media.Clock.AtQpc) * 1000.0 / Stopwatch.Frequency);
+            BehaviorSettings beh = scene.Settings.Behavior;
+
+            if (beh.OnPause == PauseMode.CollapseCompact)
+            {
+                autoCompactPaused = true;
+            }
+
+            if (beh.PauseDimDelayMs > 0)
+            {
+                if (pausedMs >= beh.PauseDimDelayMs)
+                {
+                    autoDimPaused = true;
+                }
+                else
+                {
+                    nextPauseBoundaryMs = (int)Math.Ceiling(beh.PauseDimDelayMs - pausedMs) + 10;
+                }
+            }
+
+            if (beh.OnPause == PauseMode.HideAfterDelay && beh.PauseHideDelayMs > 0)
+            {
+                if (pausedMs >= beh.PauseHideDelayMs)
+                {
+                    autoHidePaused = true;
+                }
+                else
+                {
+                    int remHide = (int)Math.Ceiling(beh.PauseHideDelayMs - pausedMs) + 10;
+                    nextPauseBoundaryMs = nextPauseBoundaryMs > 0 ? Math.Min(nextPauseBoundaryMs, remHide) : remHide;
+                }
+            }
+        }
+
+        bool suppressed = IsSceneSuppressed(scene) || autoHidePaused;
+        if (suppressed)
+        {
+            var supObs = SampleCursorAndModifiers(nowMs);
+            _lastCursorObs = supObs;
+            _lastDecision = _hoverMachine.Step(
+                in supObs,
+                monitor.MonitorBoundsPx,
+                _currentCanvasBounds,
+                _currentCanvasBounds,
+                monitor.ScaleFactor,
+                scene.Settings.Behavior,
+                scene.Settings.Appearance.Vanish,
+                sceneSuppressed: true,
+                forceExpandedByScene: false);
+            _hasLastDecision = true;
+            _wasMiniPlayerExpanded = false;
+            _latchedExpandedDesiredWidthPx = 0.0;
+            _forceImmediateCursorPoll = true;
+
+            _renderer.HideAndResetMotion();
+            HideBothWindows();
+            EmitActivityIfChanged(new OverlayActivity(false, false, false, _renderer.HasLiveHostBackdrop));
+            return 0; // 0 wakeups when hidden/paused/fullscreen!
+        }
+
+        if (autoDimPaused && !scene.DimmedPaused)
+        {
+            scene = scene with { DimmedPaused = true };
+        }
+        if (autoCompactPaused && !scene.CompactMode)
+        {
+            scene = scene with { CompactMode = true };
+        }
+
+        long? clampDur = scene.Media.Track?.DurationMs ?? scene.Lyrics?.InferredDurationMs;
+        double playbackMs = scene.Media.Clock.EvaluateMs(nowQpc, clampDur)
+            + scene.Settings.Lyrics.GlobalOffsetMs
+            + scene.TrackOffsetMs;
+
+        var lineSel = KaraokeLayoutEngine.ResolveActiveLine(scene, playbackMs, nowQpc);
+        MeasuredLyricLine measured = _renderer.MeasureAndEnsureLineSurfaces(
+            scene,
+            in lineSel,
+            monitor.ScaleFactor,
+            _renderer.CurrentSmoothedPanOffsetPx);
+
+        double passiveDesiredWidthPx = measured.EffectiveContentWidthPx + 12.0;
+        bool hasSecondLine = !string.IsNullOrWhiteSpace(measured.SecondaryText);
+
+        IslandLayoutMetrics passiveLayout = GetOrComputeLayout(
+            ref _cachedPassiveKey,
+            ref _cachedPassiveLayout,
+            monitor,
+            scene.Settings.Appearance,
+            passiveDesiredWidthPx,
+            isExpanded: false,
+            hasSecondLine: hasSecondLine,
+            compactMode: scene.CompactMode,
+            driftOffsetPx: _currentTrackDriftPx);
+
+        // Latch passive pill width strictly on entering MiniPlayerExpanded (kept constant while open)
+        // so expansion grows purely upward and Previous / PlayPause / Next buttons never jump sideways!
+        double candidateExpandedWidthPx = _wasMiniPlayerExpanded
+            ? _latchedExpandedDesiredWidthPx
+            : passiveDesiredWidthPx;
+
+        IslandLayoutMetrics expandedLayout = GetOrComputeLayout(
+            ref _cachedExpandedKey,
+            ref _cachedExpandedLayout,
+            monitor,
+            scene.Settings.Appearance,
+            candidateExpandedWidthPx,
+            isExpanded: true,
+            hasSecondLine: hasSecondLine,
+            compactMode: false,
+            driftOffsetPx: _currentTrackDriftPx);
+
+        bool forceExpanded = scene.MiniPlayerExpanded || scene.InteractiveLocked;
+
+        // Throttle GetCursorPos + GetAsyncKeyState to RecommendedPollIntervalMs during 240Hz playback
+        HoverMachineDecision decision;
+        if (_forceImmediateCursorPoll || !_hasLastDecision || nowQpc >= _nextCursorPollQpc)
+        {
+            _forceImmediateCursorPoll = false;
+            _lastCursorObs = SampleCursorAndModifiers(nowMs);
+
+            // If island is springing wider toward passiveLayout, pass live visual rect as EnterBox and target as pendingWiderPillScreenPx
+            RectPx livePillRect = passiveLayout.IslandScreenPx;
+            RectPx? pendingWiderRect = null;
+            float curVisW = _renderer.CurrentSmoothedWidthPx;
+            if (curVisW > 1f && passiveLayout.IslandCanvasPx.Width > curVisW + 2.0f)
+            {
+                int centerScreenX = (passiveLayout.IslandScreenPx.Left + passiveLayout.IslandScreenPx.Right) / 2;
+                int halfCurW = (int)Math.Round(curVisW * 0.5f);
+                livePillRect = new RectPx(
+                    centerScreenX - halfCurW,
+                    passiveLayout.IslandScreenPx.Top,
+                    centerScreenX + halfCurW,
+                    passiveLayout.IslandScreenPx.Bottom);
+                pendingWiderRect = passiveLayout.IslandScreenPx;
+            }
+
+            decision = _hoverMachine.Step(
+                in _lastCursorObs,
+                monitor.MonitorBoundsPx,
+                livePillRect,
+                expandedLayout.IslandScreenPx,
+                monitor.ScaleFactor,
+                scene.Settings.Behavior,
+                scene.Settings.Appearance.Vanish,
+                sceneSuppressed: false,
+                forceExpandedByScene: forceExpanded,
+                pendingWiderPillScreenPx: pendingWiderRect);
+
+            _lastDecision = decision;
+            _hasLastDecision = true;
+            long pollDelayTicks = (long)(Math.Max(4, decision.RecommendedPollIntervalMs) * (Stopwatch.Frequency / 1000.0));
+            _nextCursorPollQpc = nowQpc + pollDelayTicks;
+        }
+        else
+        {
+            decision = _lastDecision;
+        }
+
+        if (decision.IsMiniPlayerExpanded)
+        {
+            if (!_wasMiniPlayerExpanded)
+            {
+                _wasMiniPlayerExpanded = true;
+                float curVisW = _renderer.CurrentSmoothedWidthPx;
+                double presentedLyricWidthPx = curVisW > 1f
+                    ? Math.Max(0.0, curVisW - (passiveLayout.IslandCanvasPx.Width - passiveLayout.LyricViewportCanvasPx.Width))
+                    : passiveDesiredWidthPx;
+                _latchedExpandedDesiredWidthPx = presentedLyricWidthPx;
+                expandedLayout = GetOrComputeLayout(
+                    ref _cachedExpandedKey,
+                    ref _cachedExpandedLayout,
+                    monitor,
+                    scene.Settings.Appearance,
+                    _latchedExpandedDesiredWidthPx,
+                    isExpanded: true,
+                    hasSecondLine: hasSecondLine,
+                    compactMode: false,
+                    driftOffsetPx: _currentTrackDriftPx);
+            }
+        }
+        else
+        {
+            _wasMiniPlayerExpanded = false;
+            _latchedExpandedDesiredWidthPx = 0.0;
+        }
+
+        IslandLayoutMetrics activeLayout = decision.IsMiniPlayerExpanded ? expandedLayout : passiveLayout;
+
+        KaraokeSweepState sweep = KaraokeLayoutEngine.EvaluateSweep(
+            measured,
+            lineSel.Line,
+            playbackMs,
+            activeLayout.LyricViewportCanvasPx.Width,
+            monitor.ScaleFactor,
+            scene.Settings.Appearance);
+
+        HoverVanishVisualSample vanish = _hoverMachine.EvaluateVisualSample(
+            nowMs,
+            scene.Settings.Appearance.Vanish,
+            activeLayout.IslandCanvasPx.Height,
+            monitor.ScaleFactor);
+
+        // Commit DWM visual frame BEFORE showing HWND_Visual to eliminate any 1-frame empty/stale flash
+        _renderer.RenderFrame(
+            scene,
+            activeLayout,
+            measured,
+            in sweep,
+            in vanish,
+            _latestSpectrum,
+            _hoveredButton,
+            _pressedButton,
+            nowMs,
+            isVisible: true);
+
+        if (!_offscreenHeadlessMode && !_visualWindowShown)
+        {
+            ShowWindow(_hwndVisual, SW_SHOWNOACTIVATE);
+            _visualWindowShown = true;
+        }
+
+        // Show HWND_Input ONLY when cursor is inside expanded island (or InteractiveLocked) AND BOTH width and height have snapped exactly to target
+        bool boxSettledForInput = _renderer.IsExpandedBoxSettled(
+            activeLayout.IslandCanvasPx.Width,
+            activeLayout.IslandCanvasPx.Height,
+            tolerancePx: 0.01f);
+        UpdateInputProxyWindow(
+            decision.ShouldShowInputWindow && boxSettledForInput && !_offscreenHeadlessMode,
+            activeLayout);
+
+        bool wantsSpectrum = !decision.IsHoverHidden
+            && scene.Settings.Appearance.ShowSpectrum
+            && scene.Media.Clock.State == PlayState.Playing
+            && scene.Environment.IsDisplayOn;
+
+        EmitActivityIfChanged(new OverlayActivity(
+            IsVisible: true,
+            WantsSpectrum: wantsSpectrum,
+            IsHoverHidden: decision.IsHoverHidden,
+            HasLiveHostBackdrop: _renderer.HasLiveHostBackdrop));
+
+        bool isPlaying = scene.Media.Clock.State == PlayState.Playing;
+        bool isLineSyncedOverflowPanning = !decision.IsHoverHidden
+            && isPlaying
+            && measured.Syllables.Count == 0
+            && lineSel.Line is { StartMs: long ls, EndMs: long le } && le > ls
+            && measured.PrimaryWidthPx > activeLayout.LyricViewportCanvasPx.Width + 1.5f;
+
+        // Keep 4ms (240Hz) cadence active while vanish transitions, width/height/pan springs, active syllables, or spectrum run
+        bool activelyAnimatingVisuals =
+            decision.State is OverlayInteractionState.EvadingOut or OverlayInteractionState.RecoveringIn
+            || (!decision.IsHoverHidden && _renderer.IsMotionSettling)
+            || (!decision.IsHoverHidden && isPlaying
+                && (sweep.ActiveSyllableIndex >= 0 || wantsSpectrum || isLineSyncedOverflowPanning));
+
+        if (activelyAnimatingVisuals)
+        {
+            return 4; // 240Hz frame cadence
+        }
+
+        int wakeMs = decision.RecommendedPollIntervalMs;
+
+        // Include next syllable StartMs on current line AND next lyric line StartMs in earliest wake deadline
+        if (!decision.IsHoverHidden && isPlaying)
+        {
+            for (int i = 0; i < measured.Syllables.Count; i++)
+            {
+                long sylStart = measured.Syllables[i].StartMs;
+                if (sylStart > playbackMs)
+                {
+                    int msToSyl = (int)Math.Clamp(Math.Ceiling(sylStart - playbackMs), 4.0, 2000.0);
+                    wakeMs = wakeMs > 0 ? Math.Min(wakeMs, msToSyl) : msToSyl;
+                    break;
+                }
+            }
+
+            if (scene.Lyrics is { Lines.Count: > 0 } doc)
+            {
+                int nextIdx = lineSel.LineIndex + 1;
+                if (nextIdx >= 0 && nextIdx < doc.Lines.Count && doc.Lines[nextIdx].StartMs is long nextStartMs)
+                {
+                    int msToNextLine = (int)Math.Clamp(Math.Ceiling(nextStartMs - playbackMs), 4.0, 2000.0);
+                    wakeMs = wakeMs > 0 ? Math.Min(wakeMs, msToNextLine) : msToNextLine;
+                }
+            }
+        }
+
+        if (nextPauseBoundaryMs > 0)
+        {
+            wakeMs = wakeMs > 0 ? Math.Min(wakeMs, nextPauseBoundaryMs) : nextPauseBoundaryMs;
+        }
+
+        return wakeMs;
+    }
+
+    private IslandLayoutMetrics GetOrComputeLayout(
+        ref PassiveLayoutCacheKey cachedKey,
+        ref IslandLayoutMetrics? cachedMetrics,
+        MonitorDescriptor monitor,
+        AppearanceSettings appearance,
+        double desiredWidthPx,
+        bool isExpanded,
+        bool hasSecondLine,
+        bool compactMode,
+        int driftOffsetPx)
+    {
+        var key = new PassiveLayoutCacheKey(
+            MonitorBounds: monitor.MonitorBoundsPx,
+            Dpi: monitor.Dpi,
+            Appearance: appearance,
+            DesiredWidthHalfPx: (int)Math.Round(desiredWidthPx * 2.0),
+            IsExpanded: isExpanded,
+            HasSecondLine: hasSecondLine,
+            CompactMode: compactMode,
+            DriftOffsetPx: driftOffsetPx,
+            HeadlessRelocated: _offscreenHeadlessMode);
+
+        if (cachedMetrics is not null && key == cachedKey)
+        {
+            return cachedMetrics;
+        }
+
+        IslandLayoutMetrics computed = IslandGeometryMath.ComputeLayout(
+            monitor,
+            appearance,
+            desiredWidthPx,
+            isExpanded,
+            hasSecondLine,
+            compactMode,
+            driftOffsetPx);
+
+        if (_offscreenHeadlessMode)
+        {
+            computed = RelocateLayoutToCanvas(computed, _currentCanvasBounds);
+        }
+
+        cachedKey = key;
+        cachedMetrics = computed;
+        return computed;
+    }
+
+    private void OnNewSceneArrived(OverlayScene next)
+    {
+        _activeScene = next;
+        MonitorDescriptor mon = ResolveTargetMonitor(next.Environment);
+
+        string? trackKey = next.Media.Track?.Key.Value;
+        bool trackChanged = !string.Equals(trackKey, _lastTrackKey, StringComparison.Ordinal);
+        bool lyricsChanged = !ReferenceEquals(next.Lyrics, _lastLyricDocRef);
+        bool dpiOrMaxWidthChanged = Math.Abs(mon.ScaleFactor - _lastMonitorScale) > 1e-4
+            || next.Settings.Appearance.MaxIslandWidthDip != _lastMaxIslandWidthDip;
+
+        if (trackChanged)
+        {
+            _lastTrackKey = trackKey;
+            _trackSequenceCounter++;
+            _currentTrackDriftPx = IslandGeometryMath.ComputeTrackDriftPx(
+                trackKey,
+                _trackSequenceCounter,
+                next.Settings.Behavior.WoledPixelDrift);
+            _lastLyricDocRef = null;
+            _wasMiniPlayerExpanded = false;
+            _latchedExpandedDesiredWidthPx = 0.0;
+        }
+
+        if (trackChanged || lyricsChanged || dpiOrMaxWidthChanged)
+        {
+            _lastLyricDocRef = next.Lyrics;
+            _lastMonitorScale = mon.ScaleFactor;
+            _lastMaxIslandWidthDip = next.Settings.Appearance.MaxIslandWidthDip;
+
+            int estimatedSongWideMaxPx = EstimateSongWideMaxWidthPx(next, mon);
+            int maxAllowedPx = IslandGeometryMath.SnapEvenPx(
+                Math.Clamp(next.Settings.Appearance.MaxIslandWidthDip, 320, 720),
+                mon.ScaleFactor);
+            _hoverMachine.NotifyTrackAndSongMaxWidth(
+                trackKey,
+                estimatedSongWideMaxPx,
+                maxAllowedPx,
+                forceReset: trackChanged || dpiOrMaxWidthChanged);
+        }
+    }
+
+    private static int EstimateSongWideMaxWidthPx(OverlayScene scene, MonitorDescriptor monitor)
+    {
+        double s = monitor.ScaleFactor;
+        double u = Math.Clamp(scene.Settings.Appearance.ScalePercent, 50, 200) / 100.0;
+        double approxPxPerChar = 14.2 * u * s;
+        int maxAllowed = IslandGeometryMath.SnapEvenPx(
+            Math.Clamp(scene.Settings.Appearance.MaxIslandWidthDip, 320, 720),
+            s);
+
+        int widestChars = 14;
+        if (scene.Lyrics is { Lines.Count: > 0 } doc)
+        {
+            for (int i = 0; i < doc.Lines.Count; i++)
+            {
+                int len = doc.Lines[i].Text?.Length ?? 0;
+                if (len > widestChars) widestChars = len;
+            }
+        }
+
+        int rawPx = (int)Math.Round(widestChars * approxPxPerChar + 110 * s);
+        return Math.Clamp(IslandGeometryMath.MakeEven(rawPx), 220, maxAllowed);
+    }
+
+    private void UpdateInputProxyWindow(bool shouldShow, IslandLayoutMetrics activeLayout)
+    {
+        if (_hwndInput == IntPtr.Zero) return;
+
+        if (!shouldShow)
+        {
+            if (_inputWindowShown)
+            {
+                ShowWindow(_hwndInput, SW_HIDE);
+                _inputWindowShown = false;
+                _trackingInputMouseLeave = false;
+                _hoveredButton = TransportButtonKind.None;
+                _pressedButton = TransportButtonKind.None;
+            }
+            return;
+        }
+
+        // Cover ONLY the expanded island rect so clicking Prev / PlayPause / Next works with MA_NOACTIVATE
+        RectPx targetScreenRect = activeLayout.IslandScreenPx;
+        if (!_inputWindowShown || targetScreenRect != _currentInputBounds)
+        {
+            _currentInputBounds = targetScreenRect;
+            StampMinimalAlphaHitSurface(_hwndInput, targetScreenRect, activeLayout.IslandCanvasPx.TopRadiusPx, activeLayout.IslandCanvasPx.BottomRadiusPx);
+            if (!_inputWindowShown)
+            {
+                ShowWindow(_hwndInput, SW_SHOWNOACTIVATE);
+                _inputWindowShown = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Populates HWND_Input via UpdateLayeredWindow with alpha = 1/255 inside the expanded island
+    /// silhouette (visually 0.00 imperceptible, 100% mouse hit-active) and alpha = 0 outside corners.
+    /// </summary>
+    private static void StampMinimalAlphaHitSurface(IntPtr hwnd, RectPx screenRect, float topRadiusPx, float bottomRadiusPx)
+    {
+        int w = Math.Max(16, screenRect.Width);
+        int h = Math.Max(16, screenRect.Height);
+
+        IntPtr memDc = CreateCompatibleDC(IntPtr.Zero);
+        if (memDc == IntPtr.Zero) return;
+
+        IntPtr hDib = IntPtr.Zero;
+        IntPtr oldObj = IntPtr.Zero;
+
+        try
+        {
+            var bmi = new BITMAPINFOHEADER
+            {
+                biSize = (uint)sizeof(BITMAPINFOHEADER),
+                biWidth = w,
+                biHeight = -h, // Top-down DIB
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0 // BI_RGB
+            };
+
+            hDib = CreateDIBSection(memDc, ref bmi, 0, out void* bits, IntPtr.Zero, 0);
+            if (hDib == IntPtr.Zero || bits == null) return;
+
+            oldObj = SelectObject(memDc, hDib);
+
+            uint* px = (uint*)bits;
+            float rt = Math.Max(0f, topRadiusPx);
+            float rb = Math.Max(0f, bottomRadiusPx);
+
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    bool inside = IsPointInsideRoundedBox(x + 0.5f, y + 0.5f, w, h, rt, rb);
+                    px[y * w + x] = inside ? 0x01000000u : 0x00000000u; // Premultiplied A=1, R=G=B=0
+                }
+            }
+
+            var dstPt = new POINT { X = screenRect.Left, Y = screenRect.Top };
+            var size = new SIZE { cx = w, cy = h };
+            var srcPt = new POINT { X = 0, Y = 0 };
+            var blend = new BLENDFUNCTION
+            {
+                BlendOp = AC_SRC_OVER,
+                BlendFlags = 0,
+                SourceConstantAlpha = 255,
+                AlphaFormat = AC_SRC_ALPHA
+            };
+
+            UpdateLayeredWindow(hwnd, IntPtr.Zero, ref dstPt, ref size, memDc, ref srcPt, 0, ref blend, ULW_ALPHA);
+            SetWindowPos(hwnd, HWND_TOPMOST, screenRect.Left, screenRect.Top, w, h, SWP_NOACTIVATE);
+        }
+        finally
+        {
+            if (oldObj != IntPtr.Zero) SelectObject(memDc, oldObj);
+            if (hDib != IntPtr.Zero) DeleteObject(hDib);
+            if (memDc != IntPtr.Zero) DeleteDC(memDc);
+        }
+    }
+
+    private static bool IsPointInsideRoundedBox(float x, float y, float w, float h, float rt, float rb)
+    {
+        if (y < rt)
+        {
+            if (x < rt)
+            {
+                float dx = rt - x, dy = rt - y;
+                return dx * dx + dy * dy <= rt * rt;
+            }
+            if (x > w - rt)
+            {
+                float dx = x - (w - rt), dy = rt - y;
+                return dx * dx + dy * dy <= rt * rt;
+            }
+        }
+        else if (rb > 0.5f && y > h - rb)
+        {
+            if (x < rb)
+            {
+                float dx = rb - x, dy = y - (h - rb);
+                return dx * dx + dy * dy <= rb * rb;
+            }
+            if (x > w - rb)
+            {
+                float dx = x - (w - rb), dy = y - (h - rb);
+                return dx * dx + dy * dy <= rb * rb;
+            }
+        }
+        return true;
+    }
+
+    private void HideBothWindows()
+    {
+        if (_inputWindowShown && _hwndInput != IntPtr.Zero)
+        {
+            ShowWindow(_hwndInput, SW_HIDE);
+            _inputWindowShown = false;
+            _trackingInputMouseLeave = false;
+        }
+        if (_visualWindowShown && _hwndVisual != IntPtr.Zero)
+        {
+            ShowWindow(_hwndVisual, SW_HIDE);
+            _visualWindowShown = false;
+        }
+        _hoveredButton = TransportButtonKind.None;
+        _pressedButton = TransportButtonKind.None;
+    }
+
+    private void EmitActivityIfChanged(OverlayActivity next)
+    {
+        if (next != _lastReportedActivity)
+        {
+            _lastReportedActivity = next;
+            _onActivity(next);
+        }
+    }
+
+    private static bool IsSceneSuppressed(OverlayScene scene)
+    {
+        if (scene.Suppression != SuppressionFlags.None) return true;
+        if (!scene.Environment.IsDisplayOn || scene.Environment.IsSessionLocked) return true;
+        if (scene.Settings.Behavior.HideInFullscreen && scene.Environment.IsTargetFullscreen) return true;
+        if (scene.Media.Track is null && !scene.MiniPlayerExpanded && !scene.InteractiveLocked) return true;
+        return false;
+    }
+
+    private static MonitorDescriptor ResolveTargetMonitor(EnvironmentSnapshot env)
+    {
+        if (env.TargetMonitor is not null) return env.TargetMonitor;
+        if (env.Monitors.Count > 0) return env.Monitors[0];
+        return EnvironmentSnapshot.Default.TargetMonitor!;
+    }
+
+    private static IslandLayoutMetrics RelocateLayoutToCanvas(IslandLayoutMetrics m, RectPx canvas)
+    {
+        var box = m.IslandCanvasPx;
+        var screen = new RectPx(
+            canvas.Left + (int)Math.Round(box.Left),
+            canvas.Top + (int)Math.Round(box.Top),
+            canvas.Left + (int)Math.Round(box.Right),
+            canvas.Top + (int)Math.Round(box.Bottom));
+        return m with { CanvasScreenPx = canvas, IslandScreenPx = screen };
+    }
+
+    private static CursorObservation SampleCursorAndModifiers(double nowMs)
+    {
+        GetCursorPos(out POINT pt);
+
+        bool mouseDown =
+            (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+
+        HotModifiers mods = HotModifiers.None;
+        if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) mods |= HotModifiers.Control;
+        if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) mods |= HotModifiers.Alt;
+        if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) mods |= HotModifiers.Shift;
+        if ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0) mods |= HotModifiers.Win;
+
+        return new CursorObservation(nowMs, pt.X, pt.Y, mouseDown, mods);
+    }
+
+    private static void ApplyNonRudeDwmAttributes(IntPtr hwnd, bool enableHostBackdrop)
+    {
+        SetPropW(hwnd, "NonRudeHWND", (IntPtr)1);
+        int cornerPref = DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
+        int borderColor = unchecked((int)DWMWA_COLOR_NONE);
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
+        int disableTransitions = 1;
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disableTransitions, sizeof(int));
+
+        if (enableHostBackdrop)
+        {
+            int useBackdrop = 1;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, ref useBackdrop, sizeof(int));
+        }
+    }
+
+    private IntPtr HandleVisualWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch (msg)
+        {
+            case WM_MOUSEACTIVATE:
+                return (IntPtr)MA_NOACTIVATE;
+            case WM_NCHITTEST:
+                return (IntPtr)HTTRANSPARENT;
+            case WM_ERASEBKGND:
+                return (IntPtr)1;
+            case WM_DPICHANGED:
+            case WM_DISPLAYCHANGE:
+                _forceImmediateCursorPoll = true;
+                SignalStaWake();
+                return IntPtr.Zero;
+            case WM_APP_WAKE:
+                return IntPtr.Zero;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private IntPtr HandleInputWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch (msg)
+        {
+            case WM_MOUSEACTIVATE:
+                // CRITICAL: Clicking Previous / PlayPause / Next NEVER steals focus from editor or game!
+                return (IntPtr)MA_NOACTIVATE;
+
+            case WM_NCHITTEST:
+                return (IntPtr)HTCLIENT;
+
+            case WM_ERASEBKGND:
+                return (IntPtr)1;
+
+            case WM_MOUSEMOVE:
+            {
+                if (!_trackingInputMouseLeave)
+                {
+                    var tme = new TRACKMOUSEEVENT
+                    {
+                        cbSize = (uint)sizeof(TRACKMOUSEEVENT),
+                        dwFlags = TME_LEAVE,
+                        hwndTrack = hwnd,
+                        dwHoverTime = 0
+                    };
+                    TrackMouseEvent(ref tme);
+                    _trackingInputMouseLeave = true;
+                }
+
+                TransportButtonKind hit = HitTestInputPoint(lParam);
+                if (hit != _hoveredButton)
+                {
+                    _hoveredButton = hit;
+                    SignalStaWake();
+                }
+                return IntPtr.Zero;
+            }
+
+            case WM_MOUSELEAVE:
+            {
+                _trackingInputMouseLeave = false;
+                _hoveredButton = TransportButtonKind.None;
+                _pressedButton = TransportButtonKind.None;
+
+                // Immediately hide unlocked HWND_Input and clear hover latch on pointer exit!
+                if (_activeScene is { InteractiveLocked: false, MiniPlayerExpanded: false } unlockedScene)
+                {
+                    if (_inputWindowShown && _hwndInput != IntPtr.Zero)
+                    {
+                        ShowWindow(_hwndInput, SW_HIDE);
+                        _inputWindowShown = false;
+                    }
+
+                    double nowMs = GetNowMsQpc(Stopwatch.GetTimestamp());
+                    GetCursorPos(out POINT pt);
+                    bool shouldEvade = unlockedScene.Settings.Behavior.HoverHide
+                        && _hasLastDecision
+                        && _lastDecision.KeepOutBoxScreenPx.Contains(pt.X, pt.Y);
+                    _hoverMachine.NotifyPointerLeftInputWindow(nowMs, shouldEvade);
+                    _wasMiniPlayerExpanded = false;
+                    _latchedExpandedDesiredWidthPx = 0.0;
+                }
+
+                _forceImmediateCursorPoll = true;
+                SignalStaWake();
+                return IntPtr.Zero;
+            }
+
+            case WM_LBUTTONDOWN:
+            {
+                TransportButtonKind hit = HitTestInputPoint(lParam);
+                _hoveredButton = hit;
+                _pressedButton = hit;
+                SignalStaWake();
+                return IntPtr.Zero;
+            }
+
+            case WM_LBUTTONUP:
+            {
+                TransportButtonKind hit = HitTestInputPoint(lParam);
+                TransportButtonKind wasPressed = _pressedButton;
+                _pressedButton = TransportButtonKind.None;
+                _hoveredButton = hit;
+                SignalStaWake();
+
+                if (hit != TransportButtonKind.None && hit == wasPressed)
+                {
+                    AppCommandKind cmdKind = hit switch
+                    {
+                        TransportButtonKind.Previous => AppCommandKind.Previous,
+                        TransportButtonKind.PlayPause => AppCommandKind.PlayPause,
+                        TransportButtonKind.Next => AppCommandKind.Next,
+                        _ => AppCommandKind.PlayPause
+                    };
+                    _onCommand(new AppCommand(cmdKind));
+                }
+                return IntPtr.Zero;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private TransportButtonKind HitTestInputPoint(IntPtr lParam)
+    {
+        if (_activeScene is null) return TransportButtonKind.None;
+
+        int clientX = (short)(lParam.ToInt64() & 0xFFFF);
+        int clientY = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+        int screenX = _currentInputBounds.Left + clientX;
+        int screenY = _currentInputBounds.Top + clientY;
+        int canvasX = screenX - _currentCanvasBounds.Left;
+        int canvasY = screenY - _currentCanvasBounds.Top;
+
+        if (_cachedExpandedLayout is { } cachedExpanded)
+        {
+            return cachedExpanded.TransportBar.HitTestCanvas(canvasX, canvasY);
+        }
+
+        MonitorDescriptor mon = ResolveTargetMonitor(_activeScene.Environment);
+        double latchedWidth = _latchedExpandedDesiredWidthPx > 0.0
+            ? _latchedExpandedDesiredWidthPx
+            : Math.Max((_renderer.CurrentMeasuredLine?.EffectiveContentWidthPx ?? 120f) + 12.0, _hoverMachine.SongWideMaxWidthPx);
+
+        IslandLayoutMetrics expanded = IslandGeometryMath.ComputeLayout(
+            mon,
+            _activeScene.Settings.Appearance,
+            latchedWidth,
+            isExpanded: true,
+            hasSecondLine: !string.IsNullOrWhiteSpace(_renderer.CurrentMeasuredLine?.SecondaryText),
+            compactMode: false,
+            driftOffsetPx: _currentTrackDriftPx);
+
+        return expanded.TransportBar.HitTestCanvas(canvasX, canvasY);
+    }
+
+    private static void EnsureWindowClassesRegistered()
+    {
+        lock (s_classRegLock)
+        {
+            if (s_classesRegistered) return;
+
+            IntPtr hInstance = GetModuleHandleW(null);
+            fixed (char* pVisName = VisualClassName)
+            fixed (char* pInpName = InputClassName)
+            {
+                var wcVis = new WNDCLASSEXW
+                {
+                    cbSize = (uint)sizeof(WNDCLASSEXW),
+                    lpfnWndProc = &StaticVisualWndProc,
+                    hInstance = hInstance,
+                    lpszClassName = pVisName
+                };
+                RegisterClassExW(ref wcVis);
+
+                var wcInp = new WNDCLASSEXW
+                {
+                    cbSize = (uint)sizeof(WNDCLASSEXW),
+                    lpfnWndProc = &StaticInputWndProc,
+                    hInstance = hInstance,
+                    hCursor = LoadCursorW(IntPtr.Zero, (IntPtr)32512 /* IDC_ARROW */),
+                    lpszClassName = pInpName
+                };
+                RegisterClassExW(ref wcInp);
+            }
+
+            s_classesRegistered = true;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static IntPtr StaticVisualWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        IntPtr userData = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if (userData != IntPtr.Zero)
+        {
+            var host = GCHandle.FromIntPtr(userData).Target as DualHwndOverlayHost;
+            if (host is not null && !host._disposed)
+            {
+                return host.HandleVisualWndProc(hwnd, msg, wParam, lParam);
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static IntPtr StaticInputWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        IntPtr userData = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if (userData != IntPtr.Zero)
+        {
+            var host = GCHandle.FromIntPtr(userData).Target as DualHwndOverlayHost;
+            if (host is not null && !host._disposed)
+            {
+                return host.HandleInputWndProc(hwnd, msg, wParam, lParam);
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private void CleanupOnStaThread()
+    {
+        _renderer.Dispose();
+
+        if (_hwndInput != IntPtr.Zero)
+        {
+            SetWindowLongPtrW(_hwndInput, GWLP_USERDATA, IntPtr.Zero);
+            DestroyWindow(_hwndInput);
+            _hwndInput = IntPtr.Zero;
+        }
+
+        if (_hwndVisual != IntPtr.Zero)
+        {
+            SetWindowLongPtrW(_hwndVisual, GWLP_USERDATA, IntPtr.Zero);
+            DestroyWindow(_hwndVisual);
+            _hwndVisual = IntPtr.Zero;
+        }
+
+        if (_waitableTimer != IntPtr.Zero)
+        {
+            CloseHandle(_waitableTimer);
+            _waitableTimer = IntPtr.Zero;
+        }
+
+        if (_dqController != IntPtr.Zero)
+        {
+            Marshal.Release(_dqController);
+            _dqController = IntPtr.Zero;
+        }
+
+        // Free GCHandle ONLY after clearing GWLP_USERDATA and destroying both HWNDs on the STA thread
+        if (_selfHandle.IsAllocated)
+        {
+            _selfHandle.Free();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        IntPtr hwnd = _hwndVisual;
+        if (hwnd != IntPtr.Zero)
+        {
+            PostMessageW(hwnd, WM_APP_SHUTDOWN, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        Thread? sta = _staThread;
+        _staThread = null;
+
+        bool exitedCleanly = sta is null || sta.Join(TimeSpan.FromSeconds(5));
+        if (sta is null && _selfHandle.IsAllocated)
+        {
+            _selfHandle.Free();
+        }
+
+        if (exitedCleanly)
+        {
+            _startedGate.Dispose();
+        }
+    }
+
+    // =========================================================================
+    // Win32 P/Invoke Signatures
+    // =========================================================================
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DispatcherQueueOptions
+    {
+        public int dwSize;
+        public int threadType;
+        public int apartmentType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WNDCLASSEXW
+    {
+        public uint cbSize;
+        public uint style;
+        public delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, IntPtr> lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public char* lpszMenuName;
+        public char* lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SIZE { public int cx; public int cy; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMsg
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct BLENDFUNCTION
+    {
+        public byte BlendOp;
+        public byte BlendFlags;
+        public byte SourceConstantAlpha;
+        public byte AlphaFormat;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TRACKMOUSEEVENT
+    {
+        public uint cbSize;
+        public uint dwFlags;
+        public IntPtr hwndTrack;
+        public uint dwHoverTime;
+    }
+
+    [DllImport("CoreMessaging.dll")]
+    private static extern int CreateDispatcherQueueController(DispatcherQueueOptions options, out IntPtr dispatcherQueueController);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWaitableTimerExW(IntPtr lpTimerAttributes, string? lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWaitableTimerW(IntPtr lpTimerAttributes, [MarshalAs(UnmanagedType.Bool)] bool bManualReset, string? lpTimerName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWaitableTimer(IntPtr hTimer, ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, [MarshalAs(UnmanagedType.Bool)] bool fResume);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CancelWaitableTimer(IntPtr hTimer);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateWindowExW(
+        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
+        int x, int y, int nWidth, int nHeight,
+        IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetPropW(IntPtr hWnd, string lpString, IntPtr hData);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekMessageW(out NativeMsg lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TranslateMessage(ref NativeMsg lpMsg);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DispatchMessageW(ref NativeMsg lpMsg);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint MsgWaitForMultipleObjectsEx(uint nCount, IntPtr* pHandles, uint dwMilliseconds, uint dwWakeMask, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UpdateLayeredWindow(
+        IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
+        IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint usage, out void* ppvBits, IntPtr hSection, uint offset);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteObject(IntPtr ho);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+}

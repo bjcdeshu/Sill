@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Sill.Core.Media</RootNamespace>
+    <AssemblyName>Sill.Core.Media</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sill.Contracts\Sill.Contracts.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>Sill.App</RootNamespace>
+    <AssemblyName>Sill</AssemblyName>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sill.Contracts\Sill.Contracts.csproj" />
+    <ProjectReference Include="..\Sill.Core.Media\Sill.Core.Media.csproj" />
+    <ProjectReference Include="..\Sill.Core.Lyrics\Sill.Core.Lyrics.csproj" />
+    <ProjectReference Include="..\Sill.Overlay\Sill.Overlay.csproj" />
+  </ItemGroup>
+</Project>
