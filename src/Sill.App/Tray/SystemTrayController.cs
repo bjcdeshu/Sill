@@ -19,10 +19,27 @@ public sealed record TrayMenuSnapshot(
     string CurrentSongHeader,
     bool HasActiveSession,
     bool IsPlaying,
+    IslandDockMode DockMode,
+    string DockMenuLabel,
+    string DockBottomLabel,
+    string DockTopLabel,
+    string DockFloatingLabel,
+    bool FloatingLocked,
+    bool FloatingControlsEnabled,
+    bool CanResetFloating,
+    bool ShapeVanishSelectable,
     string FlushTabShapeLabel,
     string MicroGapPillShapeLabel,
     string SlideIntoBezelVanishLabel,
     string OpticalDissolveVanishLabel,
+    int ScalePercent,
+    string ScaleMenuLabel,
+    IReadOnlyList<(int Percent, string Label)> ScalePresets,
+    string? CustomScaleLabel,
+    int GlassOpacityPercent,
+    string GlassOpacityMenuLabel,
+    IReadOnlyList<(int Percent, string Label)> GlassOpacityPresets,
+    bool GlassBlurEnabled,
     string ToggleVisibleLabel,
     bool IsIslandManuallyVisible,
     string OffsetMenuLabel,
@@ -36,6 +53,25 @@ public sealed record TrayMenuSnapshot(
 
 public static class TrayMenuSnapshotBuilder
 {
+    private static readonly (int Percent, string Suffix)[] ScaleTiers =
+    {
+        (90, "90% 紧凑"),
+        (100, "100% 标准（默认）"),
+        (110, "110% 适中"),
+        (120, "120% 舒展"),
+        (135, "135% 醒目"),
+        (150, "150% 大号")
+    };
+
+    private static readonly (int Percent, string Suffix)[] OpacityTiers =
+    {
+        (20, "20% 冰晶"),
+        (35, "35% 轻透"),
+        (54, "54% 默认"),
+        (78, "78% 深邃"),
+        (100, "100% 纯黑")
+    };
+
     public static TrayMenuSnapshot Build(OverlayScene scene, IReadOnlyList<HotkeyBindingStatus> hotkeys)
     {
         ArgumentNullException.ThrowIfNull(scene);
@@ -58,16 +94,53 @@ public static class TrayMenuSnapshotBuilder
         else
         {
             songHeader = "♪ Sill · 等待音乐播放";
-            tooltip = "Sill · 底框液态玻璃灵动词岛";
+            tooltip = "Sill · 液态玻璃灵动词岛";
         }
 
-        GlassShape shape = scene.Settings.Appearance.Shape;
-        string flushLabel = $"{(shape == GlassShape.FlushBottomTab ? "●" : "○")} 齐底无耳玻璃坞 (A · 默认)";
+        AppearanceSettings app = scene.Settings.Appearance;
+        IslandDockMode dockMode = app.DockMode;
+        string dockShort = dockMode switch
+        {
+            IslandDockMode.Top => "上吸附",
+            IslandDockMode.Floating => "自由药丸",
+            _ => "下吸附"
+        };
+        string dockMenuLabel = $"停靠模式 ({dockShort})";
+        string dockBottomLabel = $"{(dockMode == IslandDockMode.Bottom ? "●" : "○")} 下吸附（默认）";
+        string dockTopLabel = $"{(dockMode == IslandDockMode.Top ? "●" : "○")} 上吸附";
+        string dockFloatingLabel = $"{(dockMode == IslandDockMode.Floating ? "●" : "○")} 自由灵动药丸（可拖拽）";
+
+        bool isFloating = dockMode == IslandDockMode.Floating;
+        bool canResetFloating = isFloating;
+
+        GlassShape shape = app.Shape;
+        string flushLabel = $"{(shape == GlassShape.FlushBottomTab ? "●" : "○")} 齐边无耳玻璃坞 (A · 默认)";
         string pillLabel = $"{(shape == GlassShape.MicroGapPill ? "●" : "○")} 磁吸微缝胶囊 (B)";
 
-        VanishStyle vanish = scene.Settings.Appearance.Vanish;
-        string slideLabel = $"{(vanish == VanishStyle.SlideIntoBezel ? "●" : "○")} 缩回底边隐身";
-        string dissolveLabel = $"{(vanish == VanishStyle.OpticalDissolve ? "●" : "○")} 原位雾化渐隐";
+        VanishStyle vanish = app.Vanish;
+        string slideLabel = $"{(vanish == VanishStyle.SlideIntoBezel ? "●" : "○")} 缩回边框";
+        string dissolveLabel = $"{(vanish == VanishStyle.OpticalDissolve ? "●" : "○")} 雾化渐隐";
+
+        int scalePct = Math.Clamp(app.ScalePercent, 85, 160);
+        string scaleMenuLabel = $"缩放比例 ({scalePct}%)";
+        bool matchedScalePreset = false;
+        var scalePresets = new List<(int Percent, string Label)>(ScaleTiers.Length);
+        foreach ((int p, string suffix) in ScaleTiers)
+        {
+            bool active = scalePct == p;
+            if (active) matchedScalePreset = true;
+            scalePresets.Add((p, $"{(active ? "●" : "○")} {suffix}"));
+        }
+        string? customScaleLabel = matchedScalePreset ? null : $"● 自定义 ({scalePct}%)…";
+
+        int opacityPct = Math.Clamp((int)Math.Round(((app.GlassTintArgb >> 24) & 0xFFu) * 100.0 / 255.0), 0, 100);
+        string opacityMenuLabel = $"背景不透明度 ({opacityPct}%)";
+        var opacityPresets = new List<(int Percent, string Label)>(OpacityTiers.Length);
+        foreach ((int p, string suffix) in OpacityTiers)
+        {
+            bool active = opacityPct == p;
+            opacityPresets.Add((p, $"{(active ? "●" : "○")} {suffix}"));
+        }
 
         HotkeyBindingStatus? toggleHk = hotkeys.FirstOrDefault(h => h.Command == AppCommandKind.ToggleVisible);
         string toggleSuffix = toggleHk?.FormatTrayLabelSuffix() ?? "Alt+Shift+D";
@@ -89,20 +162,49 @@ public static class TrayMenuSnapshotBuilder
             CurrentSongHeader: songHeader,
             HasActiveSession: hasSession,
             IsPlaying: isPlaying,
+            DockMode: dockMode,
+            DockMenuLabel: dockMenuLabel,
+            DockBottomLabel: dockBottomLabel,
+            DockTopLabel: dockTopLabel,
+            DockFloatingLabel: dockFloatingLabel,
+            FloatingLocked: app.FloatingLocked,
+            FloatingControlsEnabled: isFloating,
+            CanResetFloating: canResetFloating,
+            ShapeVanishSelectable: !isFloating,
             FlushTabShapeLabel: flushLabel,
             MicroGapPillShapeLabel: pillLabel,
             SlideIntoBezelVanishLabel: slideLabel,
             OpticalDissolveVanishLabel: dissolveLabel,
+            ScalePercent: scalePct,
+            ScaleMenuLabel: scaleMenuLabel,
+            ScalePresets: scalePresets,
+            CustomScaleLabel: customScaleLabel,
+            GlassOpacityPercent: opacityPct,
+            GlassOpacityMenuLabel: opacityMenuLabel,
+            GlassOpacityPresets: opacityPresets,
+            GlassBlurEnabled: app.GlassBlurEnabled,
             ToggleVisibleLabel: toggleLabel,
             IsIslandManuallyVisible: (scene.Suppression & SuppressionFlags.ManualHidden) == 0,
             OffsetMenuLabel: offsetMenuLabel,
             RefreshLyricsLabel: refreshLabel,
-            TwoLinesEnabled: scene.Settings.Appearance.TwoLines,
-            HideTranslation: scene.Settings.Appearance.HideTranslation,
-            HideRomanization: scene.Settings.Appearance.HideRomanization,
-            SecondaryMode: scene.Settings.Appearance.Secondary,
-            ShowTrackInfoOnly: scene.Settings.Appearance.ShowTrackInfoOnly,
+            TwoLinesEnabled: app.TwoLines,
+            HideTranslation: app.HideTranslation,
+            HideRomanization: app.HideRomanization,
+            SecondaryMode: app.Secondary,
+            ShowTrackInfoOnly: app.ShowTrackInfoOnly,
             LaunchAtLogin: scene.Settings.Behavior.LaunchAtLogin);
+    }
+
+    public static uint BuildGlassTintWithPercent(uint currentArgb, int percent)
+    {
+        int clamped = Math.Clamp(percent, 0, 100);
+        uint alpha = (uint)Math.Clamp((int)Math.Round(clamped * 255.0 / 100.0), 0, 255);
+        uint rgb = currentArgb & 0x00FFFFFFu;
+        if (rgb == 0)
+        {
+            rgb = 0x0016161Au;
+        }
+        return (alpha << 24) | rgb;
     }
 
     private static string Truncate(string value, int maxChars)
@@ -117,7 +219,7 @@ public static class TrayMenuSnapshotBuilder
 
 /// <summary>
 /// Win32 Shell_NotifyIconW System Tray controller with StartAllBack/Explorer TaskbarCreated recovery
-/// and a clean dark WinShun-styled Chinese management context menu.
+/// and a clean dark WinShun-styled Chinese management context menu (pure System.Drawing, zero WPF load).
 /// </summary>
 public sealed class SystemTrayController : IDisposable
 {
@@ -358,7 +460,6 @@ public sealed class SystemTrayController : IDisposable
             pt = new StaMessageWindow.POINT { X = 1280, Y = 1400 };
         }
 
-        // Standard Win32 Shell_NotifyIconW menu dismissal pattern
         SetForegroundWindow(_messageWindow.Handle);
         _activeMenu.Show(new Point(pt.X, pt.Y), ToolStripDropDownDirection.AboveLeft);
         PostMessageW(_messageWindow.Handle, StaMessageWindow.WM_NULL, IntPtr.Zero, IntPtr.Zero);
@@ -376,13 +477,13 @@ public sealed class SystemTrayController : IDisposable
             ShowImageMargin = true,
             ShowCheckMargin = true,
             Font = _menuRegularFont,
-            BackColor = Color.FromArgb(0x20, 0x20, 0x20),
+            BackColor = Color.FromArgb(0x1E, 0x1E, 0x24),
             ForeColor = Color.FromArgb(0xF2, 0xF2, 0xF5),
             Padding = new Padding(4, 6, 4, 6)
         };
         ApplyDarkDwmChromeOnOpen(menu);
 
-        // 1. Current Song Header
+        // 1. Current Song Header & Transport Controls
         var songItem = new ToolStripMenuItem(snap.CurrentSongHeader)
         {
             Font = _menuBoldFont,
@@ -391,7 +492,6 @@ public sealed class SystemTrayController : IDisposable
         songItem.Click += (_, _) => _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OpenLyricSearch));
         menu.Items.Add(songItem);
 
-        // Transport Controls: ⏮ 上一首 / ⏯ 播放·暂停 / ⏭ 下一首
         var prevItem = CreateActionItem("⏮ 上一首", () => _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.Previous)));
         prevItem.Enabled = snap.HasActiveSession;
         var playPauseItem = CreateActionItem(
@@ -406,45 +506,130 @@ public sealed class SystemTrayController : IDisposable
         menu.Items.Add(nextItem);
         menu.Items.Add(new ToolStripSeparator());
 
-        // 2. 形态一键切换 (Candidate A vs Candidate B; NO Candidate C!)
-        menu.Items.Add(CreateActionItem(snap.FlushTabShapeLabel, () =>
-            _ = _coordinator.UpdateSettingsAsync(s => s with
-            {
-                Appearance = s.Appearance with { Shape = GlassShape.FlushBottomTab }
-            })));
-        menu.Items.Add(CreateActionItem(snap.MicroGapPillShapeLabel, () =>
-            _ = _coordinator.UpdateSettingsAsync(s => s with
-            {
-                Appearance = s.Appearance with { Shape = GlassShape.MicroGapPill }
-            })));
-
-        menu.Items.Add(new ToolStripSeparator());
-
-        // 3. 悬停动效切换 (SlideIntoBezel vs OpticalDissolve)
-        menu.Items.Add(CreateActionItem(snap.SlideIntoBezelVanishLabel, () =>
-            _ = _coordinator.UpdateSettingsAsync(s => s with
-            {
-                Appearance = s.Appearance with { Vanish = VanishStyle.SlideIntoBezel }
-            })));
-        menu.Items.Add(CreateActionItem(snap.OpticalDissolveVanishLabel, () =>
-            _ = _coordinator.UpdateSettingsAsync(s => s with
-            {
-                Appearance = s.Appearance with { Vanish = VanishStyle.OpticalDissolve }
-            })));
-
-        menu.Items.Add(new ToolStripSeparator());
-
-        // 4. Quick Toggles & Submenus
+        // 2. Visibility Toggle
         var toggleVisibleItem = CreateActionItem(snap.ToggleVisibleLabel, () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ToggleVisible)));
         toggleVisibleItem.Checked = snap.IsIslandManuallyVisible;
         menu.Items.Add(toggleVisibleItem);
 
-        // 双行/翻译显示 submenu
-        var linesSubmenu = new ToolStripMenuItem("双行/翻译显示");
-        ApplyDarkDwmChromeOnOpen(linesSubmenu.DropDown);
-        linesSubmenu.DropDown.Renderer = _menuRenderer;
+        // 3. 停靠模式 Submenu (Tri-Mode Bottom / Top / Floating + Lock & Reset)
+        var dockSubmenu = CreateSubmenu(snap.DockMenuLabel);
+        dockSubmenu.DropDownItems.Add(CreateActionItem(snap.DockBottomLabel, () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { DockMode = IslandDockMode.Bottom }
+            })));
+        dockSubmenu.DropDownItems.Add(CreateActionItem(snap.DockTopLabel, () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { DockMode = IslandDockMode.Top }
+            })));
+        dockSubmenu.DropDownItems.Add(CreateActionItem(snap.DockFloatingLabel, () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { DockMode = IslandDockMode.Floating }
+            })));
+        dockSubmenu.DropDownItems.Add(new ToolStripSeparator());
 
+        var lockFloatingItem = CreateActionItem("锁定自由药丸位置", () =>
+            _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ToggleFloatingLock)));
+        lockFloatingItem.Checked = snap.FloatingLocked;
+        lockFloatingItem.Enabled = snap.FloatingControlsEnabled;
+        dockSubmenu.DropDownItems.Add(lockFloatingItem);
+
+        var resetFloatingItem = CreateActionItem("重置自由药丸位置", () =>
+            _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ResetFloatingPosition)));
+        resetFloatingItem.Enabled = snap.CanResetFloating;
+        dockSubmenu.DropDownItems.Add(resetFloatingItem);
+        menu.Items.Add(dockSubmenu);
+
+        // 4. 形态与闪避 Submenu
+        var shapeSubmenu = CreateSubmenu("形态与闪避");
+        if (!snap.ShapeVanishSelectable)
+        {
+            var forcedCaption = new ToolStripMenuItem("自由药丸固定为全胶囊 · 雾化渐隐") { Enabled = false };
+            shapeSubmenu.DropDownItems.Add(forcedCaption);
+            shapeSubmenu.DropDownItems.Add(new ToolStripSeparator());
+        }
+
+        var flushItem = CreateActionItem(snap.FlushTabShapeLabel, () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { Shape = GlassShape.FlushBottomTab }
+            }));
+        flushItem.Enabled = snap.ShapeVanishSelectable;
+        var microGapItem = CreateActionItem(snap.MicroGapPillShapeLabel, () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { Shape = GlassShape.MicroGapPill }
+            }));
+        microGapItem.Enabled = snap.ShapeVanishSelectable;
+
+        var slideItem = CreateActionItem(snap.SlideIntoBezelVanishLabel, () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { Vanish = VanishStyle.SlideIntoBezel }
+            }));
+        slideItem.Enabled = snap.ShapeVanishSelectable;
+        var dissolveItem = CreateActionItem(snap.OpticalDissolveVanishLabel, () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { Vanish = VanishStyle.OpticalDissolve }
+            }));
+        dissolveItem.Enabled = snap.ShapeVanishSelectable;
+
+        shapeSubmenu.DropDownItems.Add(flushItem);
+        shapeSubmenu.DropDownItems.Add(microGapItem);
+        shapeSubmenu.DropDownItems.Add(new ToolStripSeparator());
+        shapeSubmenu.DropDownItems.Add(slideItem);
+        shapeSubmenu.DropDownItems.Add(dissolveItem);
+        menu.Items.Add(shapeSubmenu);
+
+        // 5. 缩放比例 Submenu (90% .. 150%)
+        var scaleSubmenu = CreateSubmenu(snap.ScaleMenuLabel);
+        if (snap.CustomScaleLabel is not null)
+        {
+            scaleSubmenu.DropDownItems.Add(CreateActionItem(snap.CustomScaleLabel, () =>
+                _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OpenSettings))));
+            scaleSubmenu.DropDownItems.Add(new ToolStripSeparator());
+        }
+        foreach ((int pct, string label) in snap.ScalePresets)
+        {
+            int capturedPct = pct;
+            scaleSubmenu.DropDownItems.Add(CreateActionItem(label, () =>
+                _ = _coordinator.UpdateSettingsAsync(s => s with
+                {
+                    Appearance = s.Appearance with { ScalePercent = capturedPct }
+                })));
+        }
+        menu.Items.Add(scaleSubmenu);
+
+        // 6. 背景不透明度 Submenu (#61: 20% / 35% / 54% 默认 / 78% / 100% 纯黑 + 毛玻璃模糊开关)
+        var opacitySubmenu = CreateSubmenu(snap.GlassOpacityMenuLabel);
+        foreach ((int pct, string label) in snap.GlassOpacityPresets)
+        {
+            int capturedPct = pct;
+            opacitySubmenu.DropDownItems.Add(CreateActionItem(label, () =>
+                _ = _coordinator.UpdateSettingsAsync(s => s with
+                {
+                    Appearance = s.Appearance with
+                    {
+                        GlassTintArgb = TrayMenuSnapshotBuilder.BuildGlassTintWithPercent(s.Appearance.GlassTintArgb, capturedPct)
+                    }
+                })));
+        }
+        opacitySubmenu.DropDownItems.Add(new ToolStripSeparator());
+        var blurItem = CreateActionItem("液态毛玻璃模糊 (Acrylic)", () =>
+            _ = _coordinator.UpdateSettingsAsync(s => s with
+            {
+                Appearance = s.Appearance with { GlassBlurEnabled = !s.Appearance.GlassBlurEnabled }
+            }));
+        blurItem.Checked = snap.GlassBlurEnabled;
+        opacitySubmenu.DropDownItems.Add(blurItem);
+        menu.Items.Add(opacitySubmenu);
+
+        // 7. 双行/翻译显示 Submenu
+        var linesSubmenu = CreateSubmenu("双行/翻译显示");
         var singleLineItem = CreateActionItem(
             $"{(!snap.TwoLinesEnabled ? "●" : "○")} 单行极简显示 (默认)",
             () => _ = _coordinator.UpdateSettingsAsync(s => s with
@@ -514,29 +699,26 @@ public sealed class SystemTrayController : IDisposable
         linesSubmenu.DropDownItems.Add(trackOnlyToggle);
         menu.Items.Add(linesSubmenu);
 
-        // 歌词时间微调 (-0.5s / -0.1s / 重置 / +0.1s / +0.5s)
-        var offsetSubmenu = new ToolStripMenuItem(snap.OffsetMenuLabel);
-        ApplyDarkDwmChromeOnOpen(offsetSubmenu.DropDown);
-        offsetSubmenu.DropDown.Renderer = _menuRenderer;
-        offsetSubmenu.DropDownItems.Add(CreateActionItem("-0.5s (提前半秒)", () =>
+        menu.Items.Add(new ToolStripSeparator());
+
+        // 8. 歌词时间微调 / 重新匹配 / 手动搜词
+        var offsetSubmenu = CreateSubmenu(snap.OffsetMenuLabel);
+        offsetSubmenu.DropDownItems.Add(CreateActionItem("-0.5s (-500ms)", () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OffsetMinus500))));
-        offsetSubmenu.DropDownItems.Add(CreateActionItem("-0.1s (微幅提前)", () =>
+        offsetSubmenu.DropDownItems.Add(CreateActionItem("-0.1s (-100ms)", () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OffsetMinus100))));
         offsetSubmenu.DropDownItems.Add(CreateActionItem("重置偏移 (0.0s)", () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OffsetReset))));
-        offsetSubmenu.DropDownItems.Add(CreateActionItem("+0.1s (微幅延后)", () =>
+        offsetSubmenu.DropDownItems.Add(CreateActionItem("+0.1s (+100ms)", () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OffsetPlus100))));
-        offsetSubmenu.DropDownItems.Add(CreateActionItem("+0.5s (延后半秒)", () =>
+        offsetSubmenu.DropDownItems.Add(CreateActionItem("+0.5s (+500ms)", () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OffsetPlus500))));
         menu.Items.Add(offsetSubmenu);
 
-        // 重新匹配歌词 / 手动搜词
         menu.Items.Add(CreateActionItem(snap.RefreshLyricsLabel, () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.RefreshLyrics))));
         menu.Items.Add(CreateActionItem("手动搜词与绑定...", () =>
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OpenLyricSearch))));
-        menu.Items.Add(CreateActionItem("从 Lyricify Fusion 导入习惯与缓存", () =>
-            _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ImportLyricifyBaseline))));
 
         var startupItem = CreateActionItem("开机自动启动", () =>
             _ = _coordinator.UpdateSettingsAsync(s => s with
@@ -553,6 +735,19 @@ public sealed class SystemTrayController : IDisposable
             _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.Quit))));
 
         return menu;
+    }
+
+    private ToolStripMenuItem CreateSubmenu(string text)
+    {
+        var item = new ToolStripMenuItem(text)
+        {
+            Padding = new Padding(4, 3, 4, 3)
+        };
+        ApplyDarkDwmChromeOnOpen(item.DropDown);
+        item.DropDown.Renderer = _menuRenderer;
+        item.DropDown.BackColor = Color.FromArgb(0x1E, 0x1E, 0x24);
+        item.DropDown.ForeColor = Color.FromArgb(0xF2, 0xF2, 0xF5);
+        return item;
     }
 
     private static ToolStripMenuItem CreateActionItem(string text, Action onClick)

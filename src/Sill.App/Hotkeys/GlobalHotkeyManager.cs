@@ -51,17 +51,63 @@ public static class HotkeyFormatter
         if ((modifiers & HotModifiers.Shift) != 0) parts.Add("Shift");
         if ((modifiers & HotModifiers.Win) != 0) parts.Add("Win");
 
-        string keyLabel = virtualKey switch
-        {
-            >= 0x41 and <= 0x5A => ((char)virtualKey).ToString(),
-            >= 0x30 and <= 0x39 => ((char)virtualKey).ToString(),
-            >= 0x70 and <= 0x87 => $"F{virtualKey - 0x6F}",
-            0x20 => "Space",
-            _ => $"0x{virtualKey:X2}"
-        };
-        parts.Add(keyLabel);
+        parts.Add(FormatVirtualKeyName(virtualKey));
         return string.Join("+", parts);
     }
+
+    public static IReadOnlyList<string> SplitKeycaps(HotModifiers modifiers, int virtualKey)
+    {
+        var caps = new List<string>(4);
+        if ((modifiers & HotModifiers.Control) != 0) caps.Add("Ctrl");
+        if ((modifiers & HotModifiers.Alt) != 0) caps.Add("Alt");
+        if ((modifiers & HotModifiers.Shift) != 0) caps.Add("Shift");
+        if ((modifiers & HotModifiers.Win) != 0) caps.Add("Win");
+        if (virtualKey > 0) caps.Add(FormatVirtualKeyName(virtualKey));
+        return caps;
+    }
+
+    public static bool IsSupportedVirtualKey(int virtualKey) => virtualKey switch
+    {
+        >= 0x41 and <= 0x5A => true, // A-Z
+        >= 0x30 and <= 0x39 => true, // 0-9
+        >= 0x70 and <= 0x87 => true, // F1-F24
+        0x20 => true,                // Space
+        >= 0x21 and <= 0x28 => true, // PgUp, PgDn, End, Home, Left, Up, Right, Down
+        0x2D or 0x2E => true,        // Insert, Delete
+        0xBA or 0xBB or 0xBC or 0xBD or 0xBE or 0xBF or 0xC0 => true, // ; = , - . / `
+        0xDB or 0xDC or 0xDD or 0xDE => true, // [ \ ] '
+        _ => false
+    };
+
+    public static string FormatVirtualKeyName(int virtualKey) => virtualKey switch
+    {
+        >= 0x41 and <= 0x5A => ((char)virtualKey).ToString(),
+        >= 0x30 and <= 0x39 => ((char)virtualKey).ToString(),
+        >= 0x70 and <= 0x87 => $"F{virtualKey - 0x6F}",
+        0x20 => "Space",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        _ => $"0x{virtualKey:X2}"
+    };
 }
 
 public interface IWin32HotkeyBackend : IDisposable
@@ -166,12 +212,27 @@ public sealed class GlobalHotkeyManager : IDisposable
         public int LastError { get; set; }
     }
 
+    private sealed class CaptureSuspensionToken : IDisposable
+    {
+        private GlobalHotkeyManager? _owner;
+
+        public CaptureSuspensionToken(GlobalHotkeyManager owner) => _owner = owner;
+
+        public void Dispose()
+        {
+            GlobalHotkeyManager? owner = Interlocked.Exchange(ref _owner, null);
+            owner?.EndCaptureSuspension();
+        }
+    }
+
     private readonly IWin32HotkeyBackend _backend;
     private readonly TimeSpan _reclaimInterval;
     private readonly object _gate = new();
     private readonly List<ActiveSlot> _slots = new();
     private readonly Dictionary<int, AppCommandKind> _idToCommand = new();
+    private List<HotkeyBinding>? _pendingSuspendedBindings;
     private System.Threading.Timer? _reclaimTimer;
+    private int _captureSuspendDepth;
     private int _nextId;
     private bool _disposed;
 
@@ -206,82 +267,179 @@ public sealed class GlobalHotkeyManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Temporarily unregisters native Win32 hotkeys while a StudioHotkeyRecorder is capturing input
+    /// so pressing an already-bound chord (e.g. Alt+Shift+D) reaches WPF PreviewKeyDown instead of
+    /// triggering WM_HOTKEY. Re-registers cleanly when the returned token is disposed.
+    /// </summary>
+    public IDisposable SuspendForCapture()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        _backend.InvokeOnHotkeyThread(() =>
+        {
+            lock (_gate)
+            {
+                _captureSuspendDepth++;
+                if (_captureSuspendDepth == 1)
+                {
+                    _reclaimTimer?.Dispose();
+                    _reclaimTimer = null;
+
+                    foreach (ActiveSlot slot in _slots)
+                    {
+                        if (slot.ActiveNativeId != 0)
+                        {
+                            _backend.Unregister(slot.ActiveNativeId);
+                            slot.ActiveNativeId = 0;
+                        }
+                    }
+                    _idToCommand.Clear();
+                }
+            }
+            return true;
+        });
+
+        return new CaptureSuspensionToken(this);
+    }
+
+    private void EndCaptureSuspension()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        IReadOnlyList<HotkeyBindingStatus>? resumedSnapshot = null;
+        try
+        {
+            resumedSnapshot = _backend.InvokeOnHotkeyThread(() =>
+            {
+                lock (_gate)
+                {
+                    if (_captureSuspendDepth <= 0)
+                    {
+                        return null;
+                    }
+
+                    _captureSuspendDepth--;
+                    if (_captureSuspendDepth > 0)
+                    {
+                        return null;
+                    }
+
+                    IReadOnlyList<HotkeyBinding> toRegister = _pendingSuspendedBindings is not null
+                        ? _pendingSuspendedBindings
+                        : _slots.Select(s => s.Configured).ToList();
+                    _pendingSuspendedBindings = null;
+
+                    RegisterBindingsCoreNoLock(toRegister);
+                    return SnapshotStatusesNoLock();
+                }
+            });
+        }
+        catch
+        {
+        }
+
+        if (resumedSnapshot is not null)
+        {
+            StatusChanged?.Invoke(resumedSnapshot);
+        }
+    }
+
     public IReadOnlyList<HotkeyBindingStatus> ApplyBindings(IReadOnlyList<HotkeyBinding> bindings)
     {
         ArgumentNullException.ThrowIfNull(bindings);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        bool wasSuspended = false;
         IReadOnlyList<HotkeyBindingStatus> snapshot = _backend.InvokeOnHotkeyThread(() =>
         {
             lock (_gate)
             {
-                UnregisterAllNoLock();
-
-                foreach (HotkeyBinding binding in bindings)
+                if (_captureSuspendDepth > 0)
                 {
-                    if (binding.Modifiers == HotModifiers.None || binding.VirtualKey <= 0)
-                    {
-                        continue;
-                    }
-
-                    int preferredId = AllocateIdNoLock();
-                    if (_backend.TryRegister(preferredId, binding.Modifiers, binding.VirtualKey, out int err))
-                    {
-                        var slot = new ActiveSlot
-                        {
-                            Configured = binding,
-                            ActiveNativeId = preferredId,
-                            EffectiveModifiers = binding.Modifiers,
-                            EffectiveVirtualKey = binding.VirtualKey,
-                            State = HotkeyRegistrationState.RegisteredPreferred,
-                            LastError = 0
-                        };
-                        _slots.Add(slot);
-                        _idToCommand[preferredId] = binding.Command;
-                        continue;
-                    }
-
-                    // Handle ERROR_HOTKEY_ALREADY_REGISTERED (1409) gracefully with VS Code/browser-safe fallback
-                    (HotModifiers fallbackMods, int fallbackVk) = ComputeFallbackChord(binding);
-                    int fallbackId = AllocateIdNoLock();
-                    int fallbackErr = 0;
-                    bool hasDistinctFallback = fallbackMods != binding.Modifiers || fallbackVk != binding.VirtualKey;
-                    if (hasDistinctFallback &&
-                        _backend.TryRegister(fallbackId, fallbackMods, fallbackVk, out fallbackErr))
-                    {
-                        var slot = new ActiveSlot
-                        {
-                            Configured = binding,
-                            ActiveNativeId = fallbackId,
-                            EffectiveModifiers = fallbackMods,
-                            EffectiveVirtualKey = fallbackVk,
-                            State = HotkeyRegistrationState.FallbackActive,
-                            LastError = err != 0 ? err : ErrorHotkeyAlreadyRegistered
-                        };
-                        _slots.Add(slot);
-                        _idToCommand[fallbackId] = binding.Command;
-                    }
-                    else
-                    {
-                        _slots.Add(new ActiveSlot
-                        {
-                            Configured = binding,
-                            ActiveNativeId = 0,
-                            EffectiveModifiers = binding.Modifiers,
-                            EffectiveVirtualKey = binding.VirtualKey,
-                            State = HotkeyRegistrationState.Unavailable,
-                            LastError = err != 0 ? err : fallbackErr
-                        });
-                    }
+                    wasSuspended = true;
+                    _pendingSuspendedBindings = bindings.ToList();
+                    return SnapshotStatusesNoLock();
                 }
 
-                UpdateReclaimTimerNoLock();
+                RegisterBindingsCoreNoLock(bindings);
                 return SnapshotStatusesNoLock();
             }
         });
 
-        StatusChanged?.Invoke(snapshot);
+        if (!wasSuspended)
+        {
+            StatusChanged?.Invoke(snapshot);
+        }
         return snapshot;
+    }
+
+    private void RegisterBindingsCoreNoLock(IReadOnlyList<HotkeyBinding> bindings)
+    {
+        UnregisterAllNoLock();
+
+        foreach (HotkeyBinding binding in bindings)
+        {
+            if (binding.Modifiers == HotModifiers.None || binding.VirtualKey <= 0)
+            {
+                continue;
+            }
+
+            int preferredId = AllocateIdNoLock();
+            if (_backend.TryRegister(preferredId, binding.Modifiers, binding.VirtualKey, out int err))
+            {
+                var slot = new ActiveSlot
+                {
+                    Configured = binding,
+                    ActiveNativeId = preferredId,
+                    EffectiveModifiers = binding.Modifiers,
+                    EffectiveVirtualKey = binding.VirtualKey,
+                    State = HotkeyRegistrationState.RegisteredPreferred,
+                    LastError = 0
+                };
+                _slots.Add(slot);
+                _idToCommand[preferredId] = binding.Command;
+                continue;
+            }
+
+            // Handle ERROR_HOTKEY_ALREADY_REGISTERED (1409) gracefully with VS Code/browser-safe fallback
+            (HotModifiers fallbackMods, int fallbackVk) = ComputeFallbackChord(binding);
+            int fallbackId = AllocateIdNoLock();
+            int fallbackErr = 0;
+            bool hasDistinctFallback = fallbackMods != binding.Modifiers || fallbackVk != binding.VirtualKey;
+            if (hasDistinctFallback &&
+                _backend.TryRegister(fallbackId, fallbackMods, fallbackVk, out fallbackErr))
+            {
+                var slot = new ActiveSlot
+                {
+                    Configured = binding,
+                    ActiveNativeId = fallbackId,
+                    EffectiveModifiers = fallbackMods,
+                    EffectiveVirtualKey = fallbackVk,
+                    State = HotkeyRegistrationState.FallbackActive,
+                    LastError = err != 0 ? err : ErrorHotkeyAlreadyRegistered
+                };
+                _slots.Add(slot);
+                _idToCommand[fallbackId] = binding.Command;
+            }
+            else
+            {
+                _slots.Add(new ActiveSlot
+                {
+                    Configured = binding,
+                    ActiveNativeId = 0,
+                    EffectiveModifiers = binding.Modifiers,
+                    EffectiveVirtualKey = binding.VirtualKey,
+                    State = HotkeyRegistrationState.Unavailable,
+                    LastError = err != 0 ? err : fallbackErr
+                });
+            }
+        }
+
+        UpdateReclaimTimerNoLock();
     }
 
     /// <summary>
@@ -300,6 +458,11 @@ public sealed class GlobalHotkeyManager : IDisposable
         {
             lock (_gate)
             {
+                if (_captureSuspendDepth > 0)
+                {
+                    return false;
+                }
+
                 bool changed = false;
                 foreach (ActiveSlot slot in _slots)
                 {
@@ -443,7 +606,7 @@ public sealed class GlobalHotkeyManager : IDisposable
 
     private void UpdateReclaimTimerNoLock()
     {
-        bool hasConflicts = _slots.Any(s => s.State != HotkeyRegistrationState.RegisteredPreferred);
+        bool hasConflicts = _captureSuspendDepth == 0 && _slots.Any(s => s.State != HotkeyRegistrationState.RegisteredPreferred);
         if (!hasConflicts)
         {
             _reclaimTimer?.Dispose();

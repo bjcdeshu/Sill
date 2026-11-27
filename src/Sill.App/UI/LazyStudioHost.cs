@@ -10,9 +10,11 @@ namespace Sill.App.UI;
 public enum StudioInitialTab
 {
     Appearance = 0,
-    Behavior = 1,
-    SourcesAndHotkeys = 2,
-    LyricSearch = 3
+    LyricsAndMotion = 1,
+    PlayersAndFiltering = 2,
+    HotkeysAndBehavior = 3,
+    SearchAndMigration = 4,
+    About = 5
 }
 
 /// <summary>
@@ -49,7 +51,7 @@ public sealed class LazyStudioHost : IDisposable
 
     public void OpenSettings() => OpenStudio(StudioInitialTab.Appearance);
 
-    public void OpenLyricSearch() => OpenStudio(StudioInitialTab.LyricSearch);
+    public void OpenLyricSearch() => OpenStudio(StudioInitialTab.SearchAndMigration);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void OpenStudio(StudioInitialTab initialTab)

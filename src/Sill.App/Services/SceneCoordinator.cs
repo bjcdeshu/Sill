@@ -91,6 +91,7 @@ public sealed class SceneCoordinator : IDisposable
             throw new ArgumentException("Data root must not be empty.", nameof(dataRoot));
         }
 
+        DataRoot = System.IO.Path.GetFullPath(dataRoot);
         _mediaService = mediaModule.CreateSessionService();
         _environmentWatcher = mediaModule.CreateEnvironmentWatcher();
         _spectrumAnalyzer = mediaModule.CreateSpectrumAnalyzer();
@@ -127,6 +128,19 @@ public sealed class SceneCoordinator : IDisposable
             lock (_stateLock)
             {
                 return _userState;
+            }
+        }
+    }
+
+    public string DataRoot { get; }
+
+    public OverlayActivity CurrentOverlayActivity
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _overlayActivity;
             }
         }
     }
@@ -180,7 +194,7 @@ public sealed class SceneCoordinator : IDisposable
 
         // 4. Start underlying modules
         _overlayController.Start();
-        _environmentWatcher.Start(initialSettings.Behavior.TargetMonitorId);
+        _environmentWatcher.Start(ResolveEffectiveMonitorId(initialSettings));
         await _mediaService.StartAsync(initialSettings.Media, cancel).ConfigureAwait(false);
 
         // 5. Capture initial snapshots, arm timers/lyrics if a track is already playing, and publish Scene #1
@@ -412,9 +426,11 @@ public sealed class SceneCoordinator : IDisposable
             _startupService.ApplyLaunchAtLogin(committedSettings.Behavior.LaunchAtLogin);
         }
 
-        if (!string.Equals(previousSettings.Behavior.TargetMonitorId, committedSettings.Behavior.TargetMonitorId, StringComparison.Ordinal))
+        string? prevMonitor = ResolveEffectiveMonitorId(previousSettings);
+        string? nextMonitor = ResolveEffectiveMonitorId(committedSettings);
+        if (!string.Equals(prevMonitor, nextMonitor, StringComparison.Ordinal))
         {
-            _environmentWatcher.SelectMonitor(committedSettings.Behavior.TargetMonitorId);
+            _environmentWatcher.SelectMonitor(nextMonitor);
         }
 
         if (!Equals(previousSettings.Media, committedSettings.Media))
@@ -1537,9 +1553,18 @@ public sealed class SceneCoordinator : IDisposable
                 HoverRestoreDelayMs = Math.Clamp(settings.Behavior.HoverRestoreDelayMs, 0, 2000),
                 PauseDimDelayMs = Math.Clamp(settings.Behavior.PauseDimDelayMs, 1000, 300000),
                 PauseHideDelayMs = Math.Clamp(settings.Behavior.PauseHideDelayMs, 2000, 600000)
+            },
+            Lyrics = settings.Lyrics with
+            {
+                GlobalOffsetMs = Math.Clamp(settings.Lyrics.GlobalOffsetMs, MinOffsetMs, MaxOffsetMs)
             }
         };
     }
+
+    public static string? ResolveEffectiveMonitorId(AppSettings settings) =>
+        settings.Appearance.DockMode == IslandDockMode.Floating
+            ? settings.Appearance.FloatingMonitorId ?? settings.Behavior.TargetMonitorId
+            : settings.Behavior.TargetMonitorId;
 
     private void CancelLyricsLookupNoLock()
     {
