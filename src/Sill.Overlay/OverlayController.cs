@@ -125,6 +125,39 @@ public sealed class OverlayController : IOverlayController
         host?.SimulateFloatingDragOnSta(startScreenX, startScreenY, endScreenX, endScreenY);
     }
 
+    public void BeginFloatingDragStep(int startScreenX, int startScreenY)
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.BeginFloatingDragStepOnSta(startScreenX, startScreenY);
+    }
+
+    public void MoveFloatingDragStep(int screenX, int screenY)
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.MoveFloatingDragStepOnSta(screenX, screenY);
+    }
+
+    public void EndFloatingDragStep()
+    {
+        DualHwndOverlayHost? host;
+        lock (_lifecycleGate)
+        {
+            if (_disposed) return;
+            host = _host;
+        }
+        host?.EndFloatingDragStepOnSta();
+    }
+
     public void SimulateFloatingRightClick(HotModifiers modifiers = HotModifiers.None)
     {
         DualHwndOverlayHost? host;

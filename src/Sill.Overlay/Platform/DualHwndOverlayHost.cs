@@ -83,6 +83,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private const int VK_MENU = 0x12;
     private const int VK_LWIN = 0x5B;
     private const int VK_RWIN = 0x5C;
+    private const int SM_SWAPBUTTON = 23;
 
     private const int IDC_ARROW = 32512;
     private const int IDC_SIZEALL = 32646;
@@ -126,6 +127,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private RectPx _currentCanvasBounds = new(0, 0, 0, 0);
     private RectPx _lastPresentedIslandScreenBounds = new(0, 0, 0, 0);
     private RectPx _lastLogicalIslandScreenBounds = new(0, 0, 0, 0);
+    private RectPx _lastRenderedLogicalIslandScreenBounds = new(0, 0, 0, 0);
     private long _lastRenderedSceneRevision;
     private bool _visualWindowShown;
     private bool _inputWindowShown;
@@ -148,6 +150,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private int _dragPillWidthPx;
     private int _dragPillHeightPx;
     private int _dragPassiveRowHeightPx;
+    private double _dragLatchedDesiredLyricWidthPx = 220.0;
+    private bool _dragLatchedHasSecondLine;
+    private bool _dragLatchedCompactMode;
+    private double _lastPassiveDesiredLyricWidthPx = 220.0;
+    private bool _lastPassiveHasSecondLine;
+    private bool _lastPassiveCompactMode;
     private VerticalGrowthAnchor _dragInitialVerticalAnchor;
     private FloatingAnchorOverride? _floatingAnchorOverride;
 
@@ -216,7 +224,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     public string? LastBackdropDiagnostic => _lastRuntimeFault ?? _renderer.LastBackdropDiagnostic;
     public string? LastRenderedCoverHash => _renderer.LastRenderedCoverHash;
     public uint ActiveSpectrumColorArgb => _renderer.ActiveSpectrumColorArgb;
-    public RectPx CurrentIslandScreenBounds => _lastLogicalIslandScreenBounds;
+    public RectPx CurrentIslandScreenBounds => _lastRenderedLogicalIslandScreenBounds.Width > 0
+        ? _lastRenderedLogicalIslandScreenBounds
+        : _lastLogicalIslandScreenBounds;
     public long LastRenderedSceneRevision => Volatile.Read(ref _lastRenderedSceneRevision);
 
     public void Start()
@@ -313,6 +323,34 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             UpdateFloatingDragCore(endScreenX, endScreenY);
             _ = StepAndPresentFrame();
 
+            EndFloatingDragCore(releaseHwndCapture: false);
+            _ = StepAndPresentFrame();
+        });
+    }
+
+    internal void BeginFloatingDragStepOnSta(int startScreenX, int startScreenY)
+    {
+        InvokeOnStaSynchronously(() =>
+        {
+            _ = StepAndPresentFrame();
+            _ = BeginFloatingDragCore(startScreenX, startScreenY, captureHwnd: false);
+            _ = StepAndPresentFrame();
+        });
+    }
+
+    internal void MoveFloatingDragStepOnSta(int screenX, int screenY)
+    {
+        InvokeOnStaSynchronously(() =>
+        {
+            UpdateFloatingDragCore(screenX, screenY);
+            _ = StepAndPresentFrame();
+        });
+    }
+
+    internal void EndFloatingDragStepOnSta()
+    {
+        InvokeOnStaSynchronously(() =>
+        {
             EndFloatingDragCore(releaseHwndCapture: false);
             _ = StepAndPresentFrame();
         });
@@ -613,6 +651,22 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             _renderer.Initialize(_hwndVisual, _currentCanvasBounds.Width, _currentCanvasBounds.Height);
         }
 
+        // Poll physical cursor & primary mouse button at 240Hz while dragging on live desktop so fast flicks
+        // outrunning non-activating MA_NOACTIVATE HWND_Input never strand or drop the drag!
+        if ((_dragCandidateDown || _isDraggingFloatingPill) && !_offscreenHeadlessMode)
+        {
+            GetCursorPos(out POINT liveDragPt);
+            if (IsPrimaryMouseButtonPhysicallyDown())
+            {
+                UpdateFloatingDragCore(liveDragPt.X, liveDragPt.Y);
+            }
+            else
+            {
+                UpdateFloatingDragCore(liveDragPt.X, liveDragPt.Y);
+                EndFloatingDragCore(releaseHwndCapture: true);
+            }
+        }
+
         OverlayScene scene = ApplyEffectiveFloatingOverride(_activeScene, nowMs);
         AppearanceSettings app = scene.Settings.Appearance;
         MonitorDescriptor monitor = IslandGeometryMath.ResolveTargetMonitor(scene.Environment, app);
@@ -744,8 +798,29 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             monitor.ScaleFactor,
             _renderer.CurrentSmoothedPanOffsetPx);
 
-        double passiveDesiredWidthPx = measured.EffectiveContentWidthPx + 12.0;
-        bool hasSecondLine = !string.IsNullOrWhiteSpace(measured.SecondaryText);
+        double rawPassiveDesiredWidthPx = measured.EffectiveContentWidthPx + 12.0;
+        bool rawHasSecondLine = !string.IsNullOrWhiteSpace(measured.SecondaryText);
+
+        bool freezeDragDimensions = _dragCandidateDown || _isDraggingFloatingPill;
+        double passiveDesiredWidthPx;
+        bool hasSecondLine;
+        bool effectiveCompactMode;
+
+        if (freezeDragDimensions)
+        {
+            passiveDesiredWidthPx = _dragLatchedDesiredLyricWidthPx;
+            hasSecondLine = _dragLatchedHasSecondLine;
+            effectiveCompactMode = _dragLatchedCompactMode;
+        }
+        else
+        {
+            passiveDesiredWidthPx = rawPassiveDesiredWidthPx;
+            hasSecondLine = rawHasSecondLine;
+            effectiveCompactMode = scene.CompactMode;
+            _lastPassiveDesiredLyricWidthPx = passiveDesiredWidthPx;
+            _lastPassiveHasSecondLine = hasSecondLine;
+            _lastPassiveCompactMode = effectiveCompactMode;
+        }
 
         IslandLayoutMetrics passiveLogicalLayout = IslandGeometryMath.ComputeLayout(
             monitor,
@@ -753,7 +828,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             passiveDesiredWidthPx,
             isExpanded: false,
             hasSecondLine: hasSecondLine,
-            compactMode: scene.CompactMode,
+            compactMode: effectiveCompactMode,
             driftOffsetPx: _currentTrackDriftPx);
 
         IslandLayoutMetrics passiveLayout = GetOrComputeLayout(
@@ -764,7 +839,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             passiveDesiredWidthPx,
             isExpanded: false,
             hasSecondLine: hasSecondLine,
-            compactMode: scene.CompactMode,
+            compactMode: effectiveCompactMode,
             driftOffsetPx: _currentTrackDriftPx);
 
         double candidateExpandedWidthPx = _wasMiniPlayerExpanded
@@ -905,7 +980,13 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             _pressedButton,
             nowMs,
             isVisible: true,
-            snapImmediately: _isDraggingFloatingPill);
+            snapImmediately: freezeDragDimensions);
+
+        (RectPx renderedScreenRect, float renderedTopR, float renderedBottomR) =
+            _renderer.ResolveRenderedScreenSilhouette(activeLayout);
+        (RectPx renderedLogicalRect, _, _) =
+            _renderer.ResolveRenderedScreenSilhouette(activeLogicalLayout);
+        _lastRenderedLogicalIslandScreenBounds = renderedLogicalRect;
 
         if (!_offscreenHeadlessMode && !_visualWindowShown)
         {
@@ -913,7 +994,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             _visualWindowShown = true;
         }
 
-        // Unlocked Floating Pill keeps HWND_Input active over its silhouette immediately for drag/right-click;
+        // Unlocked Floating Pill keeps HWND_Input aligned with its live rendered silhouette immediately;
         // Expanded Transport Bar shows HWND_Input once width & height have settled.
         bool boxSettledForInput = _renderer.IsExpandedBoxSettled(
             activeLayout.IslandCanvasPx.Width,
@@ -927,8 +1008,10 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
         UpdateInputProxyWindow(
             logicalShouldCaptureInput && !_offscreenHeadlessMode,
-            activeLayout,
-            allowCoarseWidthDuringSettle: isFloatingUnlocked && !_isDraggingFloatingPill && _renderer.IsMotionSettling);
+            renderedScreenRect,
+            renderedTopR,
+            renderedBottomR,
+            isAnimatingDimensions: isFloatingUnlocked && !freezeDragDimensions && _renderer.IsMotionSettling);
 
         bool wantsSpectrum = !decision.IsHoverHidden
             && app.ShowSpectrum
@@ -949,7 +1032,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             && measured.PrimaryWidthPx > activeLayout.LyricViewportCanvasPx.Width + 1.5f;
 
         bool activelyAnimatingVisuals =
-            _isDraggingFloatingPill
+            _dragCandidateDown
+            || _isDraggingFloatingPill
             || decision.State is OverlayInteractionState.EvadingOut or OverlayInteractionState.RecoveringIn
             || (!decision.IsHoverHidden && _renderer.IsMotionSettling)
             || (!decision.IsHoverHidden && isPlaying
@@ -1181,8 +1265,10 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
     private void UpdateInputProxyWindow(
         bool shouldShow,
-        IslandLayoutMetrics activeLayout,
-        bool allowCoarseWidthDuringSettle = false)
+        RectPx targetScreenRect,
+        float topRadiusPx,
+        float bottomRadiusPx,
+        bool isAnimatingDimensions = false)
     {
         if (_hwndInput == IntPtr.Zero) return;
 
@@ -1200,20 +1286,21 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             return;
         }
 
-        RectPx targetScreenRect = activeLayout.IslandScreenPx;
         int w = Math.Max(16, targetScreenRect.Width);
         int h = Math.Max(16, targetScreenRect.Height);
         var desiredSig = new InputMaskSignature(
             w,
             h,
-            (int)Math.Round(activeLayout.IslandCanvasPx.TopRadiusPx * 10f),
-            (int)Math.Round(activeLayout.IslandCanvasPx.BottomRadiusPx * 10f));
+            (int)Math.Round(topRadiusPx * 10f),
+            (int)Math.Round(bottomRadiusPx * 10f));
 
-        if (_inputWindowShown && allowCoarseWidthDuringSettle)
+        if (_inputWindowShown && isAnimatingDimensions)
         {
             int dw = Math.Abs(targetScreenRect.Width - _currentInputBounds.Width);
             int dh = Math.Abs(targetScreenRect.Height - _currentInputBounds.Height);
-            if (dw < 12 && dh < 4 && targetScreenRect.Top == _currentInputBounds.Top)
+            int dx = Math.Abs(targetScreenRect.Left - _currentInputBounds.Left);
+            int dy = Math.Abs(targetScreenRect.Top - _currentInputBounds.Top);
+            if (dw < 2 && dh < 2 && dx < 2 && dy < 2)
             {
                 return;
             }
@@ -1226,8 +1313,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             StampMinimalAlphaHitSurface(
                 _hwndInput,
                 targetScreenRect,
-                activeLayout.IslandCanvasPx.TopRadiusPx,
-                activeLayout.IslandCanvasPx.BottomRadiusPx);
+                topRadiusPx,
+                bottomRadiusPx);
             if (!_inputWindowShown)
             {
                 ShowWindow(_hwndInput, SW_SHOWNOACTIVATE);
@@ -1366,16 +1453,18 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         AppearanceSettings app = effScene.Settings.Appearance;
         MonitorDescriptor mon = IslandGeometryMath.ResolveTargetMonitor(effScene.Environment, app);
 
-        RectPx pillRect = _lastLogicalIslandScreenBounds.Width > 0
-            ? _lastLogicalIslandScreenBounds
-            : IslandGeometryMath.ComputeLayout(
-                mon,
-                app,
-                desiredLyricWidthPx: 220,
-                isExpanded: _wasMiniPlayerExpanded,
-                hasSecondLine: false,
-                compactMode: false,
-                driftOffsetPx: 0).IslandScreenPx;
+        RectPx pillRect = _lastRenderedLogicalIslandScreenBounds.Width > 0
+            ? _lastRenderedLogicalIslandScreenBounds
+            : (_lastLogicalIslandScreenBounds.Width > 0
+                ? _lastLogicalIslandScreenBounds
+                : IslandGeometryMath.ComputeLayout(
+                    mon,
+                    app,
+                    desiredLyricWidthPx: 220,
+                    isExpanded: _wasMiniPlayerExpanded,
+                    hasSecondLine: false,
+                    compactMode: false,
+                    driftOffsetPx: 0).IslandScreenPx);
 
         (_, VerticalGrowthAnchor vAnchor) = IslandGeometryMath.ResolveGrowthAnchors(app);
         int passiveRowH = _cachedPassiveLayout is { } pas
@@ -1384,6 +1473,10 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
         int safeW = Math.Max(64, pillRect.Width);
         int safeH = Math.Max(24, pillRect.Height);
+        float curSmoothedW = _renderer.CurrentSmoothedWidthPx;
+        double latchedLyricW = curSmoothedW > 1f && _cachedPassiveLayout is { } cp
+            ? Math.Max(0.0, curSmoothedW - (cp.IslandCanvasPx.Width - cp.LyricViewportCanvasPx.Width))
+            : _lastPassiveDesiredLyricWidthPx;
 
         _dragCandidateDown = true;
         _isDraggingFloatingPill = false;
@@ -1395,6 +1488,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         _dragPillWidthPx = safeW;
         _dragPillHeightPx = safeH;
         _dragPassiveRowHeightPx = passiveRowH;
+        _dragLatchedDesiredLyricWidthPx = latchedLyricW;
+        _dragLatchedHasSecondLine = _lastPassiveHasSecondLine;
+        _dragLatchedCompactMode = _lastPassiveCompactMode;
         _dragInitialVerticalAnchor = vAnchor;
 
         if (captureHwnd && _hwndInput != IntPtr.Zero)
@@ -1495,6 +1591,13 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         _dragCandidateDown = false;
         _isDraggingFloatingPill = false;
         _rightButtonPressedOnPill = false;
+
+        // Clear any uncommitted mid-drag override so a cancelled drag never strands the pill at a half-dragged position!
+        if (_floatingAnchorOverride is { ReleasedAtMs: null })
+        {
+            _floatingAnchorOverride = null;
+        }
+
         if (hadDrag)
         {
             ReleaseCapture();
@@ -1573,6 +1676,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             canvas.Left + (int)Math.Round(box.Right),
             canvas.Top + (int)Math.Round(box.Bottom));
         return m with { CanvasScreenPx = canvas, IslandScreenPx = screen };
+    }
+
+    private static bool IsPrimaryMouseButtonPhysicallyDown()
+    {
+        int vkPrimary = GetSystemMetrics(SM_SWAPBUTTON) != 0 ? VK_RBUTTON : VK_LBUTTON;
+        return (GetAsyncKeyState(vkPrimary) & 0x8000) != 0;
     }
 
     private static HotModifiers SampleHeldModifiers()
@@ -1837,7 +1946,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             {
                 if (_dragCandidateDown)
                 {
-                    EndFloatingDragCore(releaseHwndCapture: false);
+                    // Non-activating MA_NOACTIVATE HWND_Input may lose capture when a fast drag outruns the rect;
+                    // if the primary mouse button is still held on live desktop, keep tracking via the 240Hz tick loop!
+                    if (_offscreenHeadlessMode || !IsPrimaryMouseButtonPhysicallyDown())
+                    {
+                        EndFloatingDragCore(releaseHwndCapture: false);
+                    }
                     _forceImmediateCursorPoll = true;
                     SignalStaWake();
                 }
@@ -2190,6 +2304,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

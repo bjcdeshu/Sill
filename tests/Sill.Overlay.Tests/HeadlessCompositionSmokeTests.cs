@@ -236,13 +236,13 @@ public sealed class HeadlessCompositionSmokeTests
         var mediaCyan = media with { Generation = 3, Cover = new ArtworkPayload("hash-cyan-2", "image/bmp", cyanBmp) };
 
         controller.ApplyScene(baseScene with { Revision = 2, Media = mediaCoral });
-        WaitUntil(() => controller.LastRenderedCoverHash == "hash-coral-1", timeoutMs: 1500);
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 2 && controller.LastRenderedCoverHash == "hash-coral-1", timeoutMs: 1500);
         Assert.Equal("hash-coral-1", controller.LastRenderedCoverHash);
         uint coralSpectrumArgb = controller.ActiveSpectrumColorArgb;
         Assert.NotEqual(0u, coralSpectrumArgb);
 
         controller.ApplyScene(baseScene with { Revision = 3, Media = mediaCyan });
-        WaitUntil(() => controller.LastRenderedCoverHash == "hash-cyan-2", timeoutMs: 1500);
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 3 && controller.LastRenderedCoverHash == "hash-cyan-2", timeoutMs: 1500);
         Assert.Equal("hash-cyan-2", controller.LastRenderedCoverHash);
         uint cyanSpectrumArgb = controller.ActiveSpectrumColorArgb;
         Assert.NotEqual(coralSpectrumArgb, cyanSpectrumArgb);
@@ -350,8 +350,92 @@ public sealed class HeadlessCompositionSmokeTests
                 Appearance = floatingLockedSettings.Appearance with { GlassTintArgb = 0x0016161A, GlassBlurEnabled = false }
             }
         });
-        Thread.Sleep(25);
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 8, timeoutMs: 1500);
         Assert.Null(controller.LastBackdropDiagnostic);
+
+        // 5. Regression Tests (#70):
+        //    (a) Mid-drag suppression/cancellation clears uncommitted ReleasedAtMs == null override without stranding pill;
+        //    (b) Mid-drag lyric-line transition from wide chorus to short 2-char line freezes pill width until release!
+        while (emittedCommands.TryDequeue(out _)) { }
+
+        var wideAndShortLyrics = new LyricDocument(
+            new SourceRef(LyricProvider.NetEase, "186016"),
+            SyncLevel.LineSynced,
+            269_000,
+            new[]
+            {
+                new LyricLine("故事的小黄花 从出生那年就飘着 童年的荡秋千 随记忆一直晃到现在", 10_000, 20_000, Array.Empty<LyricSyllable>()),
+                new LyricLine("晴天", 25_000, 35_000, Array.Empty<LyricSyllable>())
+            });
+
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 9,
+            Media = mediaCyan with { Clock = clock with { PositionMs = 12_000, AtQpc = Stopwatch.GetTimestamp() } },
+            Lyrics = wideAndShortLyrics,
+            Settings = floatingUnlockedSettings // Saved at (0.5, 0.85) on PRIMARY
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 9, timeoutMs: 1500);
+        Thread.Sleep(120); // Let initial width settle cleanly
+
+        RectPx initialSavedBounds = controller.CurrentIslandScreenBounds;
+        int initCx = (initialSavedBounds.Left + initialSavedBounds.Right) / 2;
+        int initCy = (initialSavedBounds.Top + initialSavedBounds.Bottom) / 2;
+
+        // (a) Begin drag and move to top-left (220, 180) WITHOUT releasing, then suppress via ManualHidden
+        controller.BeginFloatingDragStep(initCx, initCy);
+        controller.MoveFloatingDragStep(220, 180);
+        RectPx midDragBounds = controller.CurrentIslandScreenBounds;
+        Assert.True(midDragBounds.Top < 350, $"Expected live mid-drag Top < 350, got {midDragBounds.Top}");
+
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 10,
+            Media = mediaCyan,
+            Lyrics = wideAndShortLyrics,
+            Settings = floatingUnlockedSettings,
+            Suppression = SuppressionFlags.ManualHidden
+        });
+        Thread.Sleep(40);
+        Assert.False(emittedCommands.TryDequeue(out _)); // Cancelled drag must NOT emit UpdateFloatingPosition!
+
+        // Unsuppress -> pill MUST reappear at saved (0.5, 0.85), NOT stuck at uncommitted (220, 180)!
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 11,
+            Media = mediaCyan with { Clock = clock with { PositionMs = 12_000, AtQpc = Stopwatch.GetTimestamp() } },
+            Lyrics = wideAndShortLyrics,
+            Settings = floatingUnlockedSettings,
+            Suppression = SuppressionFlags.None
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 11, timeoutMs: 1500);
+        RectPx restoredAfterCancelBounds = controller.CurrentIslandScreenBounds;
+        Assert.InRange(Math.Abs(restoredAfterCancelBounds.Top - initialSavedBounds.Top), 0, 2);
+        Assert.InRange(Math.Abs(restoredAfterCancelBounds.Left - initialSavedBounds.Left), 0, 2);
+
+        // (b) Mid-drag lyric line change (wide line -> tiny 2-char "晴天") MUST keep pill width frozen while dragging!
+        int wideCx = (restoredAfterCancelBounds.Left + restoredAfterCancelBounds.Right) / 2;
+        int wideCy = (restoredAfterCancelBounds.Top + restoredAfterCancelBounds.Bottom) / 2;
+        controller.BeginFloatingDragStep(wideCx, wideCy);
+        controller.MoveFloatingDragStep(420, 320);
+        int frozenDragWidthPx = controller.CurrentIslandScreenBounds.Width;
+        Assert.True(frozenDragWidthPx > 450, $"Expected wide chorus pill width > 450px, got {frozenDragWidthPx}");
+
+        // Jump playback to 28_000ms ("晴天" 2-char line) WHILE STILL DRAGGING!
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 12,
+            Media = mediaCyan with { Clock = clock with { PositionMs = 28_000, AtQpc = Stopwatch.GetTimestamp() } },
+            Lyrics = wideAndShortLyrics,
+            Settings = floatingUnlockedSettings
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 12, timeoutMs: 1500);
+        Assert.Equal(frozenDragWidthPx, controller.CurrentIslandScreenBounds.Width); // 100% frozen mid-drag!
+
+        // Release drag -> emits UpdateFloatingPosition cleanly
+        controller.EndFloatingDragStep();
+        Assert.True(emittedCommands.TryDequeue(out AppCommand? finalDragCmd));
+        Assert.Equal(AppCommandKind.UpdateFloatingPosition, finalDragCmd!.Kind);
 
         IntPtr foregroundAfter = GetForegroundWindow();
         if (foregroundBefore != IntPtr.Zero)

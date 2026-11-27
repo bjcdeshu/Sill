@@ -774,7 +774,7 @@ public static class IslandGeometryMath
     public static uint ResolveEffectiveGlassTintArgb(AppearanceSettings appearance, double? backdropLuminance = null)
     {
         uint rawTint = appearance.GlassTintArgb;
-        uint rgb = (rawTint & 0x00FFFFFFu) != 0 ? (rawTint & 0x00FFFFFFu) : 0x0016161Au;
+        uint rgb = rawTint == 0u ? 0x0016161Au : (rawTint & 0x00FFFFFFu);
         byte alpha = (byte)(rawTint >> 24);
 
         // Apply adaptive bright-backdrop boost ONLY when GlassBlurEnabled and alpha < 220

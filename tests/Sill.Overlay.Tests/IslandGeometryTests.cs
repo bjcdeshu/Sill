@@ -313,6 +313,12 @@ public sealed class IslandGeometryTests
         Assert.Equal(0xFF101014u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(solidBlack, backdropLuminance: 0.95));
         Assert.InRange(IslandGeometryMath.ComputeHairlineRimAlpha(solidBlack), 0.08f, 0.15f);
 
+        // Explicit pure #000000 black RGB with non-zero alpha (e.g. 0xFF000000 or 0x80000000) is preserved verbatim!
+        var pureZeroRgbOpaque = new AppearanceSettings(GlassTintArgb: 0xFF000000, GlassBlurEnabled: true, AdaptiveBrightBackdropTint: false);
+        Assert.Equal(0xFF000000u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(pureZeroRgbOpaque, backdropLuminance: 0.50));
+        var pureZeroRgbHalf = new AppearanceSettings(GlassTintArgb: 0x80000000, GlassBlurEnabled: false, AdaptiveBrightBackdropTint: false);
+        Assert.Equal(0x80000000u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(pureZeroRgbHalf, backdropLuminance: 0.50));
+
         // AdaptiveBrightBackdropTint is also skipped when GlassBlurEnabled == false
         var unblurredSmoky = new AppearanceSettings(GlassTintArgb: 0x8A16161A, GlassBlurEnabled: false, AdaptiveBrightBackdropTint: true);
         Assert.Equal(0x8A16161Au, IslandGeometryMath.ResolveEffectiveGlassTintArgb(unblurredSmoky, backdropLuminance: 0.95));

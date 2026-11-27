@@ -135,12 +135,59 @@ public sealed class OverlayVisualRenderer : IDisposable
     public bool IsInitialized => _compositor is not null && _windowTarget is not null;
     public bool HasLiveHostBackdrop => _glassBrushBundle?.HasLiveHostBackdrop ?? false;
     public string? LastBackdropDiagnostic => _glassBrushBundle?.DiagnosticError;
-    public string? LastRenderedCoverHash => _lastRenderedCoverHash;
+    public string? LastRenderedCoverHash => System.Threading.Volatile.Read(ref _lastRenderedCoverHash);
     public uint ActiveSpectrumColorArgb => _activeSpectrumColorArgb;
     public MeasuredLyricLine? CurrentMeasuredLine => _cachedMeasuredLine;
     public bool IsMotionSettling => _isMotionSettling;
     public float CurrentSmoothedWidthPx => _hasInitializedDimensions ? _smoothedIslandWidthPx : 0f;
+    public float CurrentSmoothedHeightPx => _hasInitializedDimensions ? _smoothedIslandHeightPx : 0f;
     public float CurrentSmoothedPanOffsetPx => _hasInitializedDimensions ? _smoothedPanOffsetPx : 0f;
+
+    public (RectPx ScreenRect, float TopRadiusPx, float BottomRadiusPx) ResolveRenderedScreenSilhouette(IslandLayoutMetrics layout)
+    {
+        IslandBoxPx targetBox = layout.IslandCanvasPx;
+        if (!_hasInitializedDimensions)
+        {
+            return (layout.IslandScreenPx, targetBox.TopRadiusPx, targetBox.BottomRadiusPx);
+        }
+
+        float animW = Math.Max(64f, _smoothedIslandWidthPx);
+        float animH = Math.Max(20f, _smoothedIslandHeightPx);
+        float animLeft = layout.HorizontalAnchor switch
+        {
+            HorizontalGrowthAnchor.Left => targetBox.Left,
+            HorizontalGrowthAnchor.Right => targetBox.Right - animW,
+            _ => targetBox.CenterX - animW * 0.5f
+        };
+        float animTop = layout.VerticalAnchor == VerticalGrowthAnchor.Top
+            ? targetBox.Top
+            : targetBox.Bottom - animH;
+
+        int sl = layout.CanvasScreenPx.Left + (int)Math.Round(animLeft);
+        int st = layout.CanvasScreenPx.Top + (int)Math.Round(animTop);
+        int sr = layout.CanvasScreenPx.Left + (int)Math.Round(animLeft + animW);
+        int sb = layout.CanvasScreenPx.Top + (int)Math.Round(animTop + animH);
+
+        float rt;
+        float rb;
+        if (targetBox.HasOpenBottomRim)
+        {
+            rt = Math.Min(targetBox.TopRadiusPx, Math.Min(animH, animW * 0.5f));
+            rb = 0f;
+        }
+        else if (targetBox.HasOpenTopRim)
+        {
+            rt = 0f;
+            rb = Math.Min(targetBox.BottomRadiusPx, Math.Min(animH, animW * 0.5f));
+        }
+        else
+        {
+            rt = Math.Min(Math.Max(targetBox.TopRadiusPx, targetBox.BottomRadiusPx), Math.Min(animH * 0.5f, animW * 0.5f));
+            rb = rt;
+        }
+
+        return (new RectPx(sl, st, Math.Max(sl + 16, sr), Math.Max(st + 16, sb)), rt, rb);
+    }
 
     public bool IsExpandedHeightSettled(float targetHeightPx, float tolerancePx = 2.0f) =>
         _hasInitializedDimensions && MathF.Abs(_smoothedIslandHeightPx - targetHeightPx) <= tolerancePx;
@@ -692,6 +739,9 @@ public sealed class OverlayVisualRenderer : IDisposable
 
         // 5. Update 5-Bar Cover-Tinted Symmetric Audio Spectrum
         UpdateSpectrumVisuals(scene, layout, latestSpectrum, nowMs, animLeft, animTop);
+
+        // Publish LastRenderedCoverHash strictly AFTER both cover squircle & spectrum accent brush have updated!
+        System.Threading.Volatile.Write(ref _lastRenderedCoverHash, scene.Media.Cover?.IdentityHash);
     }
 
     private void EnsureGlassBackdropBrush(
@@ -1369,7 +1419,6 @@ public sealed class OverlayVisualRenderer : IDisposable
             }
             _coverSurfRadiusPx = r;
             _coverSurfaceDirty = false;
-            _lastRenderedCoverHash = cover?.IdentityHash;
 
             CompositionEffectsInterop.DrawOnSurface(_coverSurface, sizePx, sizePx, (dc, _) =>
             {
