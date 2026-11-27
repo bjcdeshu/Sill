@@ -486,7 +486,7 @@ public sealed class SettingsStudioV020Tests
     [Fact]
     public async Task DualAuditRegressions_StageContinuousThresholds_SchemaV2Migration_CacheHealBypass_AndHotkeyTwoPass()
     {
-        // 1. MiniStageMath threshold continuity across 0.24 and 0.76 (zero jump on smooth drag)
+        // 1. MiniStageMath threshold continuity across 0.24 and 0.76 + wide centered pill (> 166.4 DIP) preserving 0.5 center anchor
         double pillW = 128.0;
         double pillH = 18.0;
         for (double stageX = 10.0; stageX <= MiniStageMath.ScreenWidthDip - pillW - 10.0; stageX += 4.0)
@@ -496,6 +496,16 @@ public sealed class SettingsStudioV020Tests
             Assert.True(Math.Abs(rtX - stageX) <= 0.6, $"Expected smooth stage X round-trip at {stageX}, got {rtX} (nx={nx})");
             Assert.True(Math.Abs(rtY - 81.0) <= 0.6, $"Expected smooth stage Y round-trip at 81.0, got {rtY} (ny={ny})");
         }
+
+        double widePillW = 190.0; // > 166.4 DIP (at 135%..150% scale)
+        (double wideCenterNx, _) = MiniStageMath.ToNormalized((MiniStageMath.ScreenWidthDip - widePillW) * 0.5, 81.0, widePillW, pillH);
+        Assert.Equal(0.5, wideCenterNx);
+
+        // Explicit legacy 65% clamps to 85% instead of 100%
+        UserState explicit65 = SceneCoordinator.UpgradeAndSanitizeState(new UserState(
+            1, 2, AppSettings.CreateDefault() with { Appearance = new AppearanceSettings(ScalePercent: 65) },
+            new Dictionary<string, TrackPreference>(), Array.Empty<string>()));
+        Assert.Equal(85, explicit65.Settings.Appearance.ScalePercent);
 
         // 2. GlobalHotkeyManager two-pass registration: ToggleVisible fallback (Alt+Shift+L) must NOT steal RefreshLyrics's preferred Alt+Shift+L
         var conflictBackend = new SelectiveConflictHotkeyBackend();
@@ -561,7 +571,7 @@ public sealed class SettingsStudioV020Tests
         await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OffsetPlus100));
         Assert.Equal(100, coordinator.CurrentScene.Settings.Appearance.ScalePercent);
 
-        // UIA discovers real 240,000ms duration (> 12s mismatch vs 59,000ms) -> must re-resolve with forceBypassCache = true!
+        // UIA discovers real 240,000ms duration (> 12s mismatch vs 59,000ms) -> re-resolves allowing |d:<bucket> cache check first (forceBypassCache = false)
         lock (bypassFlags) { bypassFlags.Clear(); }
         deps.EmitMedia(new MediaSnapshot(
             2, "s1", "cloudmusic.exe",
@@ -571,7 +581,7 @@ public sealed class SettingsStudioV020Tests
             TransportCapabilities.Play,
             Array.Empty<SessionSummary>()));
         await Task.Delay(50);
-        lock (bypassFlags) { Assert.Equal(new[] { true }, bypassFlags); }
+        lock (bypassFlags) { Assert.Equal(new[] { false }, bypassFlags); }
 
         // Toggling PreferWordSynced ON -> must re-resolve with forceBypassCache = true!
         lock (bypassFlags) { bypassFlags.Clear(); }

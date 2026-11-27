@@ -165,15 +165,22 @@ public sealed class SceneCoordinator : IDisposable
         }
         _started = true;
 
-        // 1. Load persisted UserState, apply v1->v2 75%->100% upgrade migration & sanitization, and persist if normalized
+        // 1. Load persisted UserState, apply v1->v2 75%->100% upgrade migration & sanitization, and best-effort persist
         UserState loaded = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
         UserState normalizedStartupState = UpgradeAndSanitizeState(loaded);
         if (loaded.Revision > 0 && normalizedStartupState != loaded)
         {
-            if (await _stateStore.TryCommitAsync(loaded.Revision, normalizedStartupState, cancel).ConfigureAwait(false))
+            try
             {
-                UserState persisted = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
-                normalizedStartupState = UpgradeAndSanitizeState(persisted);
+                if (await _stateStore.TryCommitAsync(loaded.Revision, normalizedStartupState, cancel).ConfigureAwait(false))
+                {
+                    UserState persisted = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
+                    normalizedStartupState = UpgradeAndSanitizeState(persisted);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Keep upgraded/sanitized state in memory even if settings.json is temporarily read-only or disk is full
             }
         }
 
@@ -461,13 +468,20 @@ public sealed class SceneCoordinator : IDisposable
         if (lyricsPrefsChanged)
         {
             TrackMetadata? track;
+            bool hasManualBinding = false;
             lock (_stateLock)
             {
                 track = _media.Track;
+                if (track is not null &&
+                    TryLookupTrackPreference(_userState.TrackOverrides, track, out TrackPreference pref, out _) &&
+                    pref.ManualBinding is not null)
+                {
+                    hasManualBinding = true;
+                }
             }
             if (track is not null)
             {
-                _ = ResolveLyricsForTrackAsync(track, forceBypassCache: preferWordOrProvidersChanged);
+                _ = ResolveLyricsForTrackAsync(track, forceBypassCache: preferWordOrProvidersChanged && !hasManualBinding);
             }
         }
 
@@ -896,7 +910,7 @@ public sealed class SceneCoordinator : IDisposable
             {
                 trackToResolve = updatedTrack;
                 shouldResolve = true;
-                forceBypassCache = durationMismatched;
+                forceBypassCache = false; // LyricsEngine checks exact |d:<bucket> cache first, then rejects conflicting raw-key hits!
             }
         }
 
@@ -1577,13 +1591,13 @@ public sealed class SceneCoordinator : IDisposable
         };
     }
 
-    internal static UserState UpgradeAndSanitizeState(UserState state)
+    public static UserState UpgradeAndSanitizeState(UserState state)
     {
         AppSettings settings = state.Settings;
         int nextSchema = Math.Max(state.SchemaVersion, UserState.CurrentSchemaVersion);
 
-        // Migrate v0.1.0 SchemaVersion 1 -> 2: upgrade legacy 75% default (< 85%) to the new 100% standard anchor
-        if (state.SchemaVersion < 2 && state.Revision > 0 && settings.Appearance.ScalePercent < 85)
+        // Migrate v0.1.0 SchemaVersion 1 -> 2: upgrade only the old 75% untouched default to 100% (explicit 65% clamps to 85%)
+        if (state.SchemaVersion < 2 && state.Revision > 0 && settings.Appearance.ScalePercent == 75)
         {
             settings = settings with
             {

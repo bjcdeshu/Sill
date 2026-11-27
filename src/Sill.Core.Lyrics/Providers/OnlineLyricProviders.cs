@@ -788,10 +788,21 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
         int timeoutMs,
         CancellationToken cancel)
     {
-        int musicuBudgetMs = Math.Clamp(timeoutMs / 2, 600, 1800);
-        List<QqRawSong> songs = Environment.TickCount64 < Interlocked.Read(ref _musicuThrottleUntilTick64)
-            ? new List<QqRawSong>()
-            : await TrySearchDesktopMusicuAsync(query, Math.Min(timeoutMs, musicuBudgetMs), cancel).ConfigureAwait(false);
+        int musicuHeadStartMs = Math.Clamp(timeoutMs / 2, 600, 1800);
+        Task<List<QqRawSong>>? musicuTask = Environment.TickCount64 < Interlocked.Read(ref _musicuThrottleUntilTick64)
+            ? null
+            : TrySearchDesktopMusicuAsync(query, timeoutMs, cancel);
+
+        List<QqRawSong> songs = new();
+        if (musicuTask is not null)
+        {
+            Task completed = await Task.WhenAny(musicuTask, Task.Delay(musicuHeadStartMs, cancel)).ConfigureAwait(false);
+            if (ReferenceEquals(completed, musicuTask))
+            {
+                songs = await musicuTask.ConfigureAwait(false);
+            }
+        }
+
         if (songs.Count == 0)
         {
             songs = await TrySearchLegacyEndpointAsync(
@@ -808,6 +819,11 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
                 query,
                 timeoutMs,
                 cancel).ConfigureAwait(false);
+        }
+
+        if (songs.Count == 0 && musicuTask is not null)
+        {
+            songs = await musicuTask.ConfigureAwait(false);
         }
 
         TrackMetadata effectiveTrack = context?.GetEffectiveTrack() ?? track;

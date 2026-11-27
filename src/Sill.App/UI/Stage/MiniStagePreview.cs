@@ -484,6 +484,7 @@ public sealed class MiniStagePreview : Border, IDisposable
                 if (_snapGuideY) nextY = centerStageY;
 
                 (double nx, double ny) = MiniStageMath.ToNormalized(nextX, nextY, _curW, _curH);
+                if (_snapGuideX) nx = 0.5;
                 (_curX, _curY) = MiniStageMath.ToStage(nx, ny, _curW, _curH);
                 InvalidateVisual();
 

@@ -277,13 +277,13 @@ public static class IslandGeometryMath
 
         HorizontalGrowthAnchor hAnchor;
         double anchorX;
-        if (clampedLeft < leftLimitPx)
+        if (clampedLeft < leftLimitPx && clampedRight <= rightLimitPx)
         {
             hAnchor = HorizontalGrowthAnchor.Left;
             double maxLeftRatio = Math.BitDecrement(LeftEdgeAnchorThreshold);
             anchorX = Math.Clamp((double)(clampedLeft - mb.Left) / monW, 0.0, maxLeftRatio);
         }
-        else if (clampedRight > rightLimitPx)
+        else if (clampedRight > rightLimitPx && clampedLeft >= leftLimitPx)
         {
             hAnchor = HorizontalGrowthAnchor.Right;
             double minRightRatio = Math.BitIncrement(RightEdgeAnchorThreshold);

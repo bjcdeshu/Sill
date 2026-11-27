@@ -681,7 +681,7 @@ public sealed class OverlayVisualRenderer : IDisposable
         _islandMotionVisual.Opacity = effectiveOpacity;
 
         // 1. Update Live Liquid Glass Backdrop & Antialiased Geometric Clip
-        double? backdropLuminance = SampleAmbientBackdropLuminance(app, scene.Environment.Revision, nowMs, isVisible);
+        double? backdropLuminance = SampleAmbientBackdropLuminance(app, layout.IslandScreenPx, nowMs, isVisible);
         uint desiredTint = IslandGeometryMath.ResolveEffectiveGlassTintArgb(app, backdropLuminance);
         bool transparencyAllowed = scene.Environment.TransparencyEffectsAllowed;
         EnsureGlassBackdropBrush(
@@ -1902,49 +1902,39 @@ public sealed class OverlayVisualRenderer : IDisposable
         _decodedCover = null;
         _extractedCoverAccentArgb = null;
         _lastBackdropCheckMs = -10_000.0;
-        _cachedEnvRevisionForTheme = -1;
         _cachedAmbientLuminance = null;
     }
 
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const uint GA_ROOT = 2;
+    private static readonly uint CurrentProcessId = (uint)Environment.ProcessId;
     private double _lastBackdropCheckMs = -10_000.0;
-    private long _cachedEnvRevisionForTheme = -1;
-    private bool _cachedAppsUseLightTheme;
     private double? _cachedAmbientLuminance;
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct Win32Point { public int X; public int Y; }
+
     [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
+    private static extern IntPtr WindowFromPoint(Win32Point point);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
     /// <summary>
-    /// Zero-GPU-stall (&lt; 5 µs, throttled to 1Hz) ambient bright-window / light-theme luminance detector.
-    /// Avoids GetPixel(GetDC(NULL)) DWM desktop readback stalls completely on 240Hz displays.
+    /// Zero-GPU-stall (&lt; 8 µs, throttled to 1Hz) ambient window/theme luminance detector at the overlay's own screen position.
+    /// Since HWND_Visual carries WS_EX_TRANSPARENT, WindowFromPoint hits the underlying app window directly with zero DWM readback.
     /// </summary>
-    private double? SampleAmbientBackdropLuminance(AppearanceSettings app, long envRevision, double nowMs, bool isVisible)
+    private double? SampleAmbientBackdropLuminance(AppearanceSettings app, RectPx islandScreenPx, double nowMs, bool isVisible)
     {
         if (!isVisible || !app.AdaptiveBrightBackdropTint || !app.GlassBlurEnabled || ((app.GlassTintArgb >> 24) & 0xFFu) >= 220u)
         {
             return null;
-        }
-
-        if (_cachedEnvRevisionForTheme != envRevision)
-        {
-            _cachedEnvRevisionForTheme = envRevision;
-            try
-            {
-                using Microsoft.Win32.RegistryKey? key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
-                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                    writable: false);
-                object? val = key?.GetValue("AppsUseLightTheme");
-                _cachedAppsUseLightTheme = val is int i && i != 0;
-            }
-            catch
-            {
-                _cachedAppsUseLightTheme = false;
-            }
-            _lastBackdropCheckMs = -10_000.0;
         }
 
         if (nowMs - _lastBackdropCheckMs < 1000.0)
@@ -1953,26 +1943,48 @@ public sealed class OverlayVisualRenderer : IDisposable
         }
         _lastBackdropCheckMs = nowMs;
 
-        if (_cachedAppsUseLightTheme)
+        bool appsUseLightTheme = false;
+        try
         {
-            IntPtr fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero &&
-                DwmGetWindowAttribute(fg, DWMWA_USE_IMMERSIVE_DARK_MODE, out int darkFlag, sizeof(int)) == 0 &&
-                darkFlag != 0)
-            {
-                // Active foreground window explicitly opted into dark chrome despite light system theme
-                _cachedAmbientLuminance = 0.25;
-            }
-            else
-            {
-                _cachedAmbientLuminance = 0.85;
-            }
+            using Microsoft.Win32.RegistryKey? key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                writable: false);
+            object? val = key?.GetValue("AppsUseLightTheme");
+            appsUseLightTheme = val is int i && i != 0;
         }
-        else
+        catch
         {
-            _cachedAmbientLuminance = 0.20;
         }
 
+        var centerPt = new Win32Point
+        {
+            X = (islandScreenPx.Left + islandScreenPx.Right) / 2,
+            Y = (islandScreenPx.Top + islandScreenPx.Bottom) / 2
+        };
+        IntPtr hit = WindowFromPoint(centerPt);
+        IntPtr root = hit != IntPtr.Zero ? GetAncestor(hit, GA_ROOT) : IntPtr.Zero;
+        if (root == IntPtr.Zero) root = hit;
+
+        if (root != IntPtr.Zero)
+        {
+            GetWindowThreadProcessId(root, out uint pid);
+            if (pid != CurrentProcessId &&
+                DwmGetWindowAttribute(root, DWMWA_USE_IMMERSIVE_DARK_MODE, out int darkFlag, sizeof(int)) == 0)
+            {
+                if (darkFlag != 0)
+                {
+                    _cachedAmbientLuminance = 0.20;
+                    return _cachedAmbientLuminance;
+                }
+                if (appsUseLightTheme)
+                {
+                    _cachedAmbientLuminance = 0.85;
+                    return _cachedAmbientLuminance;
+                }
+            }
+        }
+
+        _cachedAmbientLuminance = appsUseLightTheme ? 0.85 : 0.25;
         return _cachedAmbientLuminance;
     }
 }

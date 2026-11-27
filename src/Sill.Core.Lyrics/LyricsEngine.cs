@@ -110,21 +110,43 @@ public sealed class LyricsEngine : ILyricsEngine
                 "LocalSidecar");
         }
 
-        // 3. < 5ms Local SQLite Cache Lookup (validating against newly known authoritative DurationMs)
+        // 3. < 5ms Local SQLite Cache Lookup (preferring exact duration-bucketed key first, validating raw-key fallback against known DurationMs)
         if (!forceBypassCache)
         {
-            LyricDocument? cached = await _cache.TryGetByTrackKeysAsync(lookupKeys, cancel).ConfigureAwait(false);
-            if (cached is not null)
+            string primaryNormKey = lookupKeys[0];
+            LyricDocument? exactBucketHit = await _cache.TryGetByTrackKeysAsync(new[] { primaryNormKey }, cancel).ConfigureAwait(false);
+            if (exactBucketHit is not null)
             {
-                bool durationConflicted = track.DurationMs is > 0 &&
-                                          cached.InferredDurationMs is > 0 &&
-                                          Math.Abs(cached.InferredDurationMs.Value - track.DurationMs.Value) > CatalogDurationConflictToleranceMs;
-                if (!durationConflicted)
+                bool exactConflicted = track.DurationMs is > 0 &&
+                                       exactBucketHit.InferredDurationMs is > 0 &&
+                                       (exactBucketHit.InferredDurationMs.Value > track.DurationMs.Value + CatalogDurationConflictToleranceMs ||
+                                        track.DurationMs.Value - exactBucketHit.InferredDurationMs.Value > 45_000);
+                if (!exactConflicted)
                 {
                     return new LyricsResolveResult(
                         track.Key,
-                        ApplyDisplayPreferences(cached, settings.PreferSimplifiedChinese),
-                        $"CacheHit:{cached.Source.Provider}");
+                        ApplyDisplayPreferences(exactBucketHit, settings.PreferSimplifiedChinese),
+                        $"CacheHit:{exactBucketHit.Source.Provider}");
+                }
+            }
+
+            if (lookupKeys.Length > 1)
+            {
+                LyricDocument? fallbackKeyHit = await _cache.TryGetByTrackKeysAsync(lookupKeys[1..], cancel).ConfigureAwait(false);
+                if (fallbackKeyHit is not null)
+                {
+                    // When track.DurationMs became known mid-song, reject duration-agnostic fallback hits whose recording duration conflicts (>12s longer or >45s shorter than full song, preserving normal instrumental outros).
+                    bool fallbackConflicted = track.DurationMs is > 0 &&
+                                              fallbackKeyHit.InferredDurationMs is > 0 &&
+                                              (fallbackKeyHit.InferredDurationMs.Value > track.DurationMs.Value + CatalogDurationConflictToleranceMs ||
+                                               track.DurationMs.Value - fallbackKeyHit.InferredDurationMs.Value > 45_000);
+                    if (!fallbackConflicted)
+                    {
+                        return new LyricsResolveResult(
+                            track.Key,
+                            ApplyDisplayPreferences(fallbackKeyHit, settings.PreferSimplifiedChinese),
+                            $"CacheHit:{fallbackKeyHit.Source.Provider}");
+                    }
                 }
             }
         }

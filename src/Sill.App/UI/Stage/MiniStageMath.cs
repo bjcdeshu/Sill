@@ -73,11 +73,11 @@ public static class MiniStageMath
         double rightLimit = RightEdgeAnchorThreshold * ScreenWidthDip;
 
         double rawNx;
-        if (left < leftLimit)
+        if (left < leftLimit && right <= rightLimit)
         {
             rawNx = Math.Clamp(left / ScreenWidthDip, 0.0, LeftEdgeAnchorThreshold - 0.001);
         }
-        else if (right > rightLimit)
+        else if (right > rightLimit && left >= leftLimit)
         {
             rawNx = Math.Clamp(right / ScreenWidthDip, RightEdgeAnchorThreshold + 0.001, 1.0);
         }
