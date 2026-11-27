@@ -12,12 +12,15 @@ namespace Sill.Core.Lyrics.Matching;
 /// <summary>
 /// Duration-optional &amp; Traditional/Simplified-Chinese-aware track matcher.
 /// Dynamically re-normalizes field weights when stock <c>cloudmusic.exe</c> omits <c>Album</c> and <c>DurationMs</c>
-/// (<c>0.65 Title + 0.35 Artist = 1.00</c>) and penalizes unrequested Live / Instrumental / DJ / Remix editions.
+/// (<c>0.65 Title + 0.35 Artist = 1.00</c>), supports cross-provider bilingual title/artist aliases,
+/// and penalizes unrequested Live / Instrumental / DJ / Remix / Cover / Speed / Short-Snippet editions.
 /// </summary>
 public static partial class TrackMatcher
 {
     public const double DefaultMinimumAcceptScore = 0.62;
     public const double HighConfidenceScore = 0.90;
+    public const long SuspiciousShortDurationThresholdMs = 85_000;
+    public const long AuthoritativeStudioMinDurationMs = 90_000;
 
     private const double BaseTitleWeight = 0.55;
     private const double BaseArtistWeight = 0.30;
@@ -38,7 +41,9 @@ public static partial class TrackMatcher
         Acoustic = 1 << 4,
         Cover = 1 << 5,
         TempoAltered = 1 << 6,
-        ShortCut = 1 << 7
+        ShortCut = 1 << 7,
+        Movie = 1 << 8,
+        Vinyl = 1 << 9
     }
 
     public sealed record MatchEvaluation(
@@ -94,9 +99,53 @@ public static partial class TrackMatcher
         return cleaned.Length > 0 ? cleaned : folded;
     }
 
+    public static bool RequestsShortTrack(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return false;
+        }
+
+        string folded = ChineseTextConverter.FoldForMatch(title);
+        return ExplicitShortRequestRegex().IsMatch(folded);
+    }
+
+    public static bool IsInstrumentalRequested(TrackMetadata track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        EditionFlags flags = DetectEditions(track.Title) | DetectEditions(track.Album);
+        return flags.HasFlag(EditionFlags.Instrumental);
+    }
+
+    public static IReadOnlyList<string> ExpandBilingualTitleSynonyms(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return Array.Empty<string>();
+        }
+
+        string bare = BareTitle(title);
+        var list = new List<string>(2);
+        if (string.Equals(bare, "花火", StringComparison.Ordinal))
+        {
+            list.Add("火花");
+        }
+        else if (string.Equals(bare, "火花", StringComparison.Ordinal))
+        {
+            list.Add("花火");
+        }
+
+        return list;
+    }
+
     public static string ExtractEditionTag(string? title, string? album = null)
     {
         EditionFlags flags = DetectEditions(title) | DetectEditions(album);
+        return FormatEditionFlags(flags);
+    }
+
+    internal static string FormatEditionFlags(EditionFlags flags)
+    {
         if (flags == EditionFlags.None)
         {
             return string.Empty;
@@ -109,8 +158,9 @@ public static partial class TrackMatcher
         if (flags.HasFlag(EditionFlags.Remix)) parts.Add("Remix");
         if (flags.HasFlag(EditionFlags.Acoustic)) parts.Add("Acoustic");
         if (flags.HasFlag(EditionFlags.Cover)) parts.Add("Cover");
-        if (flags.HasFlag(EditionFlags.TempoAltered)) parts.Add("Speed");
+        if ( flags.HasFlag(EditionFlags.TempoAltered)) parts.Add("Speed");
         if (flags.HasFlag(EditionFlags.ShortCut)) parts.Add("Short");
+        if (flags.HasFlag(EditionFlags.Vinyl)) parts.Add("Vinyl");
         return string.Join("/", parts);
     }
 
@@ -120,6 +170,47 @@ public static partial class TrackMatcher
         IReadOnlyList<string> candidateArtists,
         string? candidateAlbum,
         long? candidateDurationMs)
+    {
+        return EvaluateCore(
+            target,
+            candidateTitles,
+            candidateArtists,
+            candidateAlbum,
+            candidateDurationMs,
+            targetTitleAliases: null,
+            targetArtistAliases: null,
+            extraCandidateEditions: EditionFlags.None);
+    }
+
+    public static MatchEvaluation Evaluate(
+        TrackMetadata target,
+        IReadOnlyList<string> candidateTitles,
+        IReadOnlyList<string> candidateArtists,
+        string? candidateAlbum,
+        long? candidateDurationMs,
+        IReadOnlyList<string>? targetTitleAliases,
+        IReadOnlyList<string>? targetArtistAliases = null)
+    {
+        return EvaluateCore(
+            target,
+            candidateTitles,
+            candidateArtists,
+            candidateAlbum,
+            candidateDurationMs,
+            targetTitleAliases,
+            targetArtistAliases,
+            extraCandidateEditions: EditionFlags.None);
+    }
+
+    internal static MatchEvaluation EvaluateCore(
+        TrackMetadata target,
+        IReadOnlyList<string> candidateTitles,
+        IReadOnlyList<string> candidateArtists,
+        string? candidateAlbum,
+        long? candidateDurationMs,
+        IReadOnlyList<string>? targetTitleAliases,
+        IReadOnlyList<string>? targetArtistAliases,
+        EditionFlags extraCandidateEditions)
     {
         ArgumentNullException.ThrowIfNull(target);
 
@@ -159,7 +250,41 @@ public static partial class TrackMatcher
         }
 
         double titleScore = ComputeBestTitleScore(target.Title, candidateTitles);
+        if (targetTitleAliases is { Count: > 0 } && titleScore < 1.0)
+        {
+            foreach (string alias in targetTitleAliases)
+            {
+                if (string.IsNullOrWhiteSpace(alias))
+                {
+                    continue;
+                }
+
+                double aliasScore = ComputeBestTitleScore(alias, candidateTitles);
+                if (aliasScore > titleScore)
+                {
+                    titleScore = aliasScore;
+                    if (titleScore >= 1.0)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
         double artistScore = hasArtist ? ComputeArtistScore(targetArtists, candArtists) : 1.0;
+        if (hasArtist && artistScore < 1.0 && targetArtistAliases is { Count: > 0 })
+        {
+            var aliasTokens = ExtractNormalizedArtists(targetArtistAliases);
+            if (aliasTokens.Count > 0)
+            {
+                double aliasArtistScore = ComputeAnyAliasArtistScore(aliasTokens, candArtists);
+                if (aliasArtistScore > artistScore)
+                {
+                    artistScore = aliasArtistScore;
+                }
+            }
+        }
+
         double durationScore = hasDuration
             ? ComputeDurationScore(target.DurationMs!.Value, candidateDurationMs!.Value)
             : 1.0;
@@ -169,11 +294,19 @@ public static partial class TrackMatcher
 
         string primaryCandidateTitle = candidateTitles.Count > 0 ? candidateTitles[0] : string.Empty;
         EditionFlags targetEditions = DetectEditions(target.Title) | DetectEditions(target.Album);
-        EditionFlags candidateEditions = DetectEditions(primaryCandidateTitle) | DetectEditions(candidateAlbum);
+        EditionFlags candidateEditions = DetectEditions(primaryCandidateTitle) | DetectEditions(candidateAlbum) | extraCandidateEditions;
 
         double penalty = ComputeEditionPenalty(targetEditions, candidateEditions);
 
-        // Severe duration mismatch guard when both durations are reliably present (e.g., 90s TV size vs 260s full song).
+        // Suspiciously short snippet / ringback guard (< 85s) when target duration is unknown and user did not ask for a short cut.
+        if ((target.DurationMs is null or <= 0) &&
+            candidateDurationMs is > 0 and < SuspiciousShortDurationThresholdMs &&
+            !RequestsShortTrack(target.Title))
+        {
+            penalty += 0.30;
+        }
+
+        // Severe duration mismatch guard when both durations are reliably present (e.g., 59s ringtone or 90s TV size vs 240s-534s full song).
         if (hasDuration && Math.Abs(target.DurationMs!.Value - candidateDurationMs!.Value) > 20_000)
         {
             penalty += 0.15;
@@ -192,7 +325,7 @@ public static partial class TrackMatcher
             wAlbum * albumScore;
 
         double finalScore = Math.Clamp(Math.Round(weighted - penalty, 4), 0.0, 1.0);
-        string editionTag = ExtractEditionTag(primaryCandidateTitle, candidateAlbum);
+        string editionTag = FormatEditionFlags(candidateEditions);
 
         return new MatchEvaluation(
             Score: finalScore,
@@ -217,6 +350,100 @@ public static partial class TrackMatcher
             string.IsNullOrWhiteSpace(candidateArtist) ? Array.Empty<string>() : new[] { candidateArtist },
             candidateAlbum,
             candidateDurationMs);
+    }
+
+    internal static bool IsStubOrUnrequestedInstrumental(LyricDocument? doc, TrackMetadata track)
+    {
+        if (doc is null || doc.Lines.Count == 0)
+        {
+            return true;
+        }
+
+        if (doc.Lines.Count <= 3)
+        {
+            bool anyPlaceholder = false;
+            bool anyRealLyric = false;
+            foreach (LyricLine line in doc.Lines)
+            {
+                string t = line.Text.Trim();
+                if (t.Length == 0)
+                {
+                    continue;
+                }
+
+                if (IsMissingLyricPlaceholder(t))
+                {
+                    anyPlaceholder = true;
+                }
+                else if (IsFakeNoLyricsInstrumentalPlaceholder(t))
+                {
+                    if (!IsInstrumentalRequested(track))
+                    {
+                        return true;
+                    }
+                }
+                else if (!IsCreditOnlyLine(t))
+                {
+                    anyRealLyric = true;
+                }
+            }
+
+            if (anyPlaceholder && !anyRealLyric)
+            {
+                return true;
+            }
+
+            // 1-2 lines containing ONLY credits ("作词: ...", "作曲: ...") with zero sung lyrics
+            if (!anyRealLyric && doc.Sync != SyncLevel.Instrumental)
+            {
+                return true;
+            }
+        }
+
+        if (doc.Sync == SyncLevel.Instrumental && !IsInstrumentalRequested(track))
+        {
+            foreach (LyricLine line in doc.Lines)
+            {
+                if (IsFakeNoLyricsInstrumentalPlaceholder(line.Text))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsMissingLyricPlaceholder(string text)
+    {
+        return text.Contains("暂无歌词", StringComparison.Ordinal) ||
+               text.Contains("暫無歌詞", StringComparison.Ordinal) ||
+               text.Contains("无歌词", StringComparison.Ordinal) ||
+               text.Contains("没有歌词", StringComparison.Ordinal) ||
+               text.Contains("歌词加载失败", StringComparison.Ordinal) ||
+               text.Contains("歌词上传中", StringComparison.Ordinal) ||
+               text.Contains("应版权方要求", StringComparison.Ordinal) ||
+               text.Equals("No lyrics", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsFakeNoLyricsInstrumentalPlaceholder(string text)
+    {
+        // QQ Music's notorious copyright/unlicensed vocal-track placeholder: "此歌曲为没有填词的纯音乐，请您欣赏"
+        return text.Contains("没有填词的纯音乐", StringComparison.Ordinal) ||
+               text.Contains("沒有填詞的純音樂", StringComparison.Ordinal) ||
+               text.Contains("此歌曲为没有填词", StringComparison.Ordinal);
+    }
+
+    private static bool IsCreditOnlyLine(string text)
+    {
+        return text.StartsWith("作词", StringComparison.Ordinal) ||
+               text.StartsWith("作曲", StringComparison.Ordinal) ||
+               text.StartsWith("编曲", StringComparison.Ordinal) ||
+               text.StartsWith("制作人", StringComparison.Ordinal) ||
+               text.StartsWith("词：", StringComparison.Ordinal) ||
+               text.StartsWith("曲：", StringComparison.Ordinal) ||
+               text.StartsWith("词:", StringComparison.Ordinal) ||
+               text.StartsWith("曲:", StringComparison.Ordinal);
     }
 
     private static double ComputeBestTitleScore(string targetTitle, IReadOnlyList<string> candidateTitles)
@@ -253,12 +480,12 @@ public static partial class TrackMatcher
                 continue;
             }
 
-            // Check bracketed alternate titles (e.g., "Dream lantern (夢灯籠)" vs "梦灯笼").
+            // Check bracketed alternate titles (e.g., "Dream lantern (夢灯籠)" vs "梦灯笼", or "スパークル (火花)(Movie ver.)" vs "火花").
             var candBracketed = ExtractBracketTokens(candRaw);
             if (candBracketed.Any(b => b.Length >= 2 && (b == bareTarget || b == fullTarget)) ||
                 targetBracketed.Any(b => b.Length >= 2 && (b == bareCand || b == fullCand)))
             {
-                best = Math.Max(best, 0.96);
+                best = Math.Max(best, 0.98);
                 continue;
             }
 
@@ -278,6 +505,30 @@ public static partial class TrackMatcher
         }
 
         return Math.Clamp(best, 0.0, 1.0);
+    }
+
+    private static double ComputeAnyAliasArtistScore(List<string> aliasTokens, List<string> candidateArtists)
+    {
+        if (aliasTokens.Count == 0 || candidateArtists.Count == 0)
+        {
+            return 0.0;
+        }
+
+        foreach (string alias in aliasTokens)
+        {
+            if (candidateArtists.Any(c => c == alias))
+            {
+                return 1.0;
+            }
+
+            if (alias.Length >= 2 &&
+                candidateArtists.Any(c => c.Length >= 2 && (c.Contains(alias, StringComparison.Ordinal) || alias.Contains(c, StringComparison.Ordinal))))
+            {
+                return 0.95;
+            }
+        }
+
+        return 0.0;
     }
 
     private static double ComputeArtistScore(List<string> targetArtists, List<string> candidateArtists)
@@ -358,12 +609,13 @@ public static partial class TrackMatcher
         if (unrequested.HasFlag(EditionFlags.Live)) penalty += 0.28;
         if (unrequested.HasFlag(EditionFlags.Dj)) penalty += 0.32;
         if (unrequested.HasFlag(EditionFlags.Remix)) penalty += 0.26;
-        if (unrequested.HasFlag(EditionFlags.Cover)) penalty += 0.24;
+        if (unrequested.HasFlag(EditionFlags.Cover)) penalty += 0.28;
         if (unrequested.HasFlag(EditionFlags.TempoAltered)) penalty += 0.28;
         if (unrequested.HasFlag(EditionFlags.Acoustic)) penalty += 0.18;
-        if (unrequested.HasFlag(EditionFlags.ShortCut)) penalty += 0.22;
+        if (unrequested.HasFlag(EditionFlags.ShortCut)) penalty += 0.26;
+        if (unrequested.HasFlag(EditionFlags.Vinyl)) penalty += 0.12;
 
-        // If user explicitly requested Live / Instrumental / Remix, slightly penalize plain studio editions so exact edition wins.
+        // If user explicitly requested Live / Instrumental / Remix / Movie, slightly penalize plain studio editions so exact edition wins.
         EditionFlags missingRequested = target & ~candidate;
         if (missingRequested != EditionFlags.None)
         {
@@ -391,6 +643,8 @@ public static partial class TrackMatcher
         if (CoverRegex().IsMatch(folded)) flags |= EditionFlags.Cover;
         if (TempoRegex().IsMatch(folded)) flags |= EditionFlags.TempoAltered;
         if (ShortCutRegex().IsMatch(folded)) flags |= EditionFlags.ShortCut;
+        if (MovieEditionRegex().IsMatch(folded)) flags |= EditionFlags.Movie;
+        if (VinylEditionRegex().IsMatch(folded)) flags |= EditionFlags.Vinyl;
 
         return flags;
     }
@@ -538,27 +792,37 @@ public static partial class TrackMatcher
     [GeneratedRegex(@"\s+")]
     private static partial Regex MultiSpaceRegex();
 
-    [GeneratedRegex(@"(?i)(?:伴奏|纯音乐|純音樂|卡拉ok|\binstrumental\b|\binst\.?(?:\b|$)|\boff\s*vocal\b|\bbacking\s*track\b|\bkaraoke\b)")]
+    // Use (?<![a-z])...(?![a-z]) rather than \b...\b so ASCII edition tokens glued to CJK characters or digits (e.g. "搁浅(live04)", "搁浅cover", "晴天dj版") are caught reliably.
+    [GeneratedRegex(@"(?i)(?:伴奏|纯音乐|純音樂|卡拉ok|消音|(?<![a-z])instrumental(?![a-z])|(?<![a-z])inst\.?(?![a-z])|(?<![a-z])off\s*vocal(?![a-z])|(?<![a-z])backing\s*track(?![a-z])|(?<![a-z])karaoke(?![a-z]))")]
     private static partial Regex InstrumentalRegex();
 
-    [GeneratedRegex(@"(?i)(?:\blive\b|现场版?|演唱會|演唱会|音乐会|\bunplugged\b|\bconcert\b)")]
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])live\d*(?![a-z])|现场|演唱會|演唱会|音乐会|巡回|巡演|音乐节|音乐盛典|(?<![a-z])unplugged(?![a-z])|(?<![a-z])concert(?![a-z]))")]
     private static partial Regex LiveRegex();
 
-    [GeneratedRegex(@"(?i)(?:\bdj\b|dj版|慢摇|电音版|\bclub\s*mix\b|\bbootleg\b)")]
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])dj(?![a-z])|慢摇|电音版|蹦迪|(?<![a-z])club\s*mix(?![a-z])|(?<![a-z])bootleg(?![a-z]))")]
     private static partial Regex DjRegex();
 
-    [GeneratedRegex(@"(?i)(?:\bremix\b|\bmashup\b|\bvip\s*mix\b)")]
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])remix(?![a-z])|(?<![a-z])mashup(?![a-z])|(?<![a-z])vip\s*mix(?![a-z])|混音)")]
     private static partial Regex RemixRegex();
 
-    [GeneratedRegex(@"(?i)(?:\bacoustic\b|不插电|吉他版|钢琴版)")]
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])acoustic(?![a-z])|不插电|吉他版|钢琴版|钢琴抒情|钢琴翻弹)")]
     private static partial Regex AcousticRegex();
 
-    [GeneratedRegex(@"(?i)(?:\bcover\b|翻唱)")]
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])cover(?![a-z])|翻唱|翻自|翻弹|原唱|(?<![a-z])tribute(?![a-z]))")]
     private static partial Regex CoverRegex();
 
-    [GeneratedRegex(@"(?i)(?:\bsped\s*up\b|\bslowed\b|倍速|0\.8x|0\.9x|1\.1x|1\.2x|1\.25x|\bnightcore\b)")]
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])sped\s*up(?![a-z])|(?<![a-z])slowed(?![a-z])|倍速|加快|加速|慢速|降速|(?:0\.[5-9]\d*|1\.[1-9]\d*)\s*x(?![a-z])|(?<![a-z])nightcore(?![a-z]))")]
     private static partial Regex TempoRegex();
 
-    [GeneratedRegex(@"(?i)(?:\btv\s*size\b|\bshort\s*ver|\bmovie\s*ver|\bdemo\b|片段)")]
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])tv\s*size(?![a-z])|(?<![a-z])short\s*ver(?![a-z])|(?<![a-z])demo(?![a-z])|铃声|彩铃|片段|纯享|高潮版|节选)")]
     private static partial Regex ShortCutRegex();
+
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])movie\s*ver)")]
+    private static partial Regex MovieEditionRegex();
+
+    [GeneratedRegex(@"(?i)(?:黑胶|(?<![a-z])vinyl(?![a-z]))")]
+    private static partial Regex VinylEditionRegex();
+
+    [GeneratedRegex(@"(?i)(?:(?<![a-z])(?:short|intro|interlude|outro|skit|tv\s*size|demo)(?![a-z])|片段|铃声|彩铃|纯享|高潮版|节选)")]
+    private static partial Regex ExplicitShortRequestRegex();
 }

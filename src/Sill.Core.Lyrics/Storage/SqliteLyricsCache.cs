@@ -16,7 +16,7 @@ namespace Sill.Core.Lyrics.Storage;
 /// </summary>
 public sealed class SqliteLyricsCache : IDisposable
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
