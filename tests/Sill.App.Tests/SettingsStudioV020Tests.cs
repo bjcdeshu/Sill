@@ -80,9 +80,12 @@ public sealed class SettingsStudioV020Tests
         public void Configure(bool active, int bandCount) { }
 
         public Func<TrackMetadata, string, CancellationToken, Task<IReadOnlyList<LyricCandidate>>>? OnSearch { get; set; }
+        public Func<TrackMetadata, TrackPreference, LyricSettings, bool, CancellationToken, Task<LyricsResolveResult>>? OnResolve { get; set; }
 
         public Task<LyricsResolveResult> ResolveAsync(TrackMetadata track, TrackPreference preference, LyricSettings settings, bool forceBypassCache, CancellationToken cancel) =>
-            Task.FromResult(new LyricsResolveResult(track.Key, null, "None"));
+            OnResolve is not null
+                ? OnResolve(track, preference, settings, forceBypassCache, cancel)
+                : Task.FromResult(new LyricsResolveResult(track.Key, null, "None"));
         public Task<IReadOnlyList<LyricCandidate>> SearchAsync(TrackMetadata track, string customQuery, LyricSettings settings, CancellationToken cancel) =>
             OnSearch is not null
                 ? OnSearch(track, customQuery, cancel)
@@ -456,5 +459,124 @@ public sealed class SettingsStudioV020Tests
             Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
             Assert.Null(staError);
         }
+    }
+
+    private sealed class SelectiveConflictHotkeyBackend : IWin32HotkeyBackend
+    {
+        public event Action<int>? HotkeyPressed { add { } remove { } }
+        public HashSet<(HotModifiers Modifiers, int Vk)> OccupiedExternally { get; } = new();
+        public HashSet<(HotModifiers Modifiers, int Vk)> ClaimedBySill { get; } = new();
+
+        public bool TryRegister(int id, HotModifiers modifiers, int virtualKey, out int win32Error)
+        {
+            if (OccupiedExternally.Contains((modifiers, virtualKey)) || !ClaimedBySill.Add((modifiers, virtualKey)))
+            {
+                win32Error = GlobalHotkeyManager.ErrorHotkeyAlreadyRegistered;
+                return false;
+            }
+            win32Error = 0;
+            return true;
+        }
+
+        public void Unregister(int id) { }
+        public T InvokeOnHotkeyThread<T>(Func<T> action) => action();
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task DualAuditRegressions_StageContinuousThresholds_SchemaV2Migration_CacheHealBypass_AndHotkeyTwoPass()
+    {
+        // 1. MiniStageMath threshold continuity across 0.24 and 0.76 (zero jump on smooth drag)
+        double pillW = 128.0;
+        double pillH = 18.0;
+        for (double stageX = 10.0; stageX <= MiniStageMath.ScreenWidthDip - pillW - 10.0; stageX += 4.0)
+        {
+            (double nx, double ny) = MiniStageMath.ToNormalized(stageX, 81.0, pillW, pillH);
+            (double rtX, double rtY) = MiniStageMath.ToStage(nx, ny, pillW, pillH);
+            Assert.True(Math.Abs(rtX - stageX) <= 0.6, $"Expected smooth stage X round-trip at {stageX}, got {rtX} (nx={nx})");
+            Assert.True(Math.Abs(rtY - 81.0) <= 0.6, $"Expected smooth stage Y round-trip at 81.0, got {rtY} (ny={ny})");
+        }
+
+        // 2. GlobalHotkeyManager two-pass registration: ToggleVisible fallback (Alt+Shift+L) must NOT steal RefreshLyrics's preferred Alt+Shift+L
+        var conflictBackend = new SelectiveConflictHotkeyBackend();
+        conflictBackend.OccupiedExternally.Add((HotModifiers.Alt | HotModifiers.Shift, 0x44)); // Alt+Shift+D occupied externally
+        using var hkMgr = new GlobalHotkeyManager(conflictBackend, reclaimInterval: Timeout.InfiniteTimeSpan);
+        IReadOnlyList<HotkeyBindingStatus> hkStatuses = hkMgr.ApplyBindings(new[]
+        {
+            new HotkeyBinding(AppCommandKind.ToggleVisible, HotModifiers.Alt | HotModifiers.Shift, 0x44),
+            new HotkeyBinding(AppCommandKind.RefreshLyrics, HotModifiers.Alt | HotModifiers.Shift, 0x4C) // User bound Refresh to Alt+Shift+L
+        });
+        Assert.Equal(HotkeyRegistrationState.Unavailable, hkStatuses[0].State);
+        Assert.Equal(HotkeyRegistrationState.RegisteredPreferred, hkStatuses[1].State);
+        Assert.Equal(0x4C, hkStatuses[1].EffectiveVirtualKey);
+
+        // 3. SchemaVersion 1 -> 2 ScalePercent 75 -> 100 startup migration persisted & preserved across OffsetPlus100,
+        //    plus forceBypassCache=true on mid-song duration mismatch heal and PreferWordSynced toggle!
+        var bypassFlags = new List<bool>();
+        var deps = new StubCoordinatorDeps
+        {
+            Stored = new UserState(
+                SchemaVersion: 1,
+                Revision: 3,
+                Settings: AppSettings.CreateDefault() with
+                {
+                    Appearance = new AppearanceSettings(ScalePercent: 75),
+                    Lyrics = LyricSettings.CreateDefault() with { PreferWordSynced = false }
+                },
+                TrackOverrides: new Dictionary<string, TrackPreference>(StringComparer.Ordinal),
+                AppliedImportFingerprints: new[] { "v1" }),
+            OnResolve = (track, _, _, forceBypass, _) =>
+            {
+                lock (bypassFlags) { bypassFlags.Add(forceBypass); }
+                long dur = track.DurationMs ?? 59_000L;
+                var doc = new LyricDocument(
+                    new SourceRef(LyricProvider.Kugou, "k1"),
+                    SyncLevel.LineSynced,
+                    dur,
+                    new[] { new LyricLine("test", 0, 2000, Array.Empty<LyricSyllable>()) });
+                return Task.FromResult(new LyricsResolveResult(track.Key, doc, "Test"));
+            }
+        };
+
+        using var coordinator = new SceneCoordinator(deps, deps, deps, @"C:\Temp\SillDualAuditV020", new NoOpStartupRegistrationService());
+        await coordinator.StartAsync();
+
+        Assert.Equal(2, deps.Stored.SchemaVersion);
+        Assert.Equal(100, coordinator.CurrentScene.Settings.Appearance.ScalePercent);
+        Assert.Equal(100, deps.Stored.Settings.Appearance.ScalePercent);
+
+        // Start duration-less track -> resolves with forceBypassCache = false (59s clip)
+        var tKey = new TrackKey("cloudmusic|搁浅|周杰伦");
+        deps.EmitMedia(new MediaSnapshot(
+            1, "s1", "cloudmusic.exe",
+            new TrackMetadata(tKey, "搁浅", new[] { "周杰伦" }, "", DurationMs: null),
+            null,
+            new ClockAnchor(1, 100, 0, 1.0, 0, 0, PlayState.Playing, ClockQuality.Probed),
+            TransportCapabilities.Play,
+            Array.Empty<SessionSummary>()));
+        await Task.Delay(50);
+        lock (bypassFlags) { Assert.Contains(false, bypassFlags); }
+
+        // Offset nudge must preserve migrated 100% ScalePercent
+        await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.OffsetPlus100));
+        Assert.Equal(100, coordinator.CurrentScene.Settings.Appearance.ScalePercent);
+
+        // UIA discovers real 240,000ms duration (> 12s mismatch vs 59,000ms) -> must re-resolve with forceBypassCache = true!
+        lock (bypassFlags) { bypassFlags.Clear(); }
+        deps.EmitMedia(new MediaSnapshot(
+            2, "s1", "cloudmusic.exe",
+            new TrackMetadata(tKey, "搁浅", new[] { "周杰伦" }, "", DurationMs: 240_000),
+            null,
+            new ClockAnchor(2, 200, 1000, 1.0, 0, 0, PlayState.Playing, ClockQuality.Probed),
+            TransportCapabilities.Play,
+            Array.Empty<SessionSummary>()));
+        await Task.Delay(50);
+        lock (bypassFlags) { Assert.Equal(new[] { true }, bypassFlags); }
+
+        // Toggling PreferWordSynced ON -> must re-resolve with forceBypassCache = true!
+        lock (bypassFlags) { bypassFlags.Clear(); }
+        await coordinator.UpdateSettingsAsync(s => s with { Lyrics = s.Lyrics with { PreferWordSynced = true } });
+        await Task.Delay(50);
+        lock (bypassFlags) { Assert.Equal(new[] { true }, bypassFlags); }
     }
 }

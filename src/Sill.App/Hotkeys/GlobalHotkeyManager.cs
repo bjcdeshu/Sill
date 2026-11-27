@@ -381,18 +381,26 @@ public sealed class GlobalHotkeyManager : IDisposable
     {
         UnregisterAllNoLock();
 
-        foreach (HotkeyBinding binding in bindings)
+        var pendingFallbacks = new List<(int SlotIndex, HotkeyBinding Binding, int PreferredErr)>();
+        var claimedChords = new HashSet<(HotModifiers Modifiers, int VirtualKey)>();
+        var slotBuffer = new ActiveSlot?[bindings.Count];
+
+        // Pass 1: Register all preferred chords first so no fallback can steal another command's preferred shortcut!
+        for (int i = 0; i < bindings.Count; i++)
         {
+            HotkeyBinding binding = bindings[i];
             bool isStandaloneFunctionKey = binding.Modifiers == HotModifiers.None && binding.VirtualKey is >= 0x70 and <= 0x87;
             if (binding.VirtualKey <= 0 || (binding.Modifiers == HotModifiers.None && !isStandaloneFunctionKey))
             {
                 continue;
             }
 
+            claimedChords.Add((binding.Modifiers, binding.VirtualKey));
+
             int preferredId = AllocateIdNoLock();
             if (_backend.TryRegister(preferredId, binding.Modifiers, binding.VirtualKey, out int err))
             {
-                var slot = new ActiveSlot
+                slotBuffer[i] = new ActiveSlot
                 {
                     Configured = binding,
                     ActiveNativeId = preferredId,
@@ -401,42 +409,57 @@ public sealed class GlobalHotkeyManager : IDisposable
                     State = HotkeyRegistrationState.RegisteredPreferred,
                     LastError = 0
                 };
-                _slots.Add(slot);
                 _idToCommand[preferredId] = binding.Command;
-                continue;
-            }
-
-            // Handle ERROR_HOTKEY_ALREADY_REGISTERED (1409) gracefully with VS Code/browser-safe fallback
-            (HotModifiers fallbackMods, int fallbackVk) = ComputeFallbackChord(binding);
-            int fallbackId = AllocateIdNoLock();
-            int fallbackErr = 0;
-            bool hasDistinctFallback = fallbackMods != binding.Modifiers || fallbackVk != binding.VirtualKey;
-            if (hasDistinctFallback &&
-                _backend.TryRegister(fallbackId, fallbackMods, fallbackVk, out fallbackErr))
-            {
-                var slot = new ActiveSlot
-                {
-                    Configured = binding,
-                    ActiveNativeId = fallbackId,
-                    EffectiveModifiers = fallbackMods,
-                    EffectiveVirtualKey = fallbackVk,
-                    State = HotkeyRegistrationState.FallbackActive,
-                    LastError = err != 0 ? err : ErrorHotkeyAlreadyRegistered
-                };
-                _slots.Add(slot);
-                _idToCommand[fallbackId] = binding.Command;
             }
             else
             {
-                _slots.Add(new ActiveSlot
+                pendingFallbacks.Add((i, binding, err));
+            }
+        }
+
+        // Pass 2: Assign conflict fallbacks only when distinct and not colliding with any configured/claimed chord
+        foreach ((int idx, HotkeyBinding binding, int err) in pendingFallbacks)
+        {
+            (HotModifiers fallbackMods, int fallbackVk) = ComputeFallbackChord(binding);
+            int fallbackErr = 0;
+            bool hasDistinctFallback = (fallbackMods != binding.Modifiers || fallbackVk != binding.VirtualKey) &&
+                                       !claimedChords.Contains((fallbackMods, fallbackVk));
+            if (hasDistinctFallback)
+            {
+                int fallbackId = AllocateIdNoLock();
+                if (_backend.TryRegister(fallbackId, fallbackMods, fallbackVk, out fallbackErr))
                 {
-                    Configured = binding,
-                    ActiveNativeId = 0,
-                    EffectiveModifiers = binding.Modifiers,
-                    EffectiveVirtualKey = binding.VirtualKey,
-                    State = HotkeyRegistrationState.Unavailable,
-                    LastError = err != 0 ? err : fallbackErr
-                });
+                    claimedChords.Add((fallbackMods, fallbackVk));
+                    slotBuffer[idx] = new ActiveSlot
+                    {
+                        Configured = binding,
+                        ActiveNativeId = fallbackId,
+                        EffectiveModifiers = fallbackMods,
+                        EffectiveVirtualKey = fallbackVk,
+                        State = HotkeyRegistrationState.FallbackActive,
+                        LastError = err != 0 ? err : ErrorHotkeyAlreadyRegistered
+                    };
+                    _idToCommand[fallbackId] = binding.Command;
+                    continue;
+                }
+            }
+
+            slotBuffer[idx] = new ActiveSlot
+            {
+                Configured = binding,
+                ActiveNativeId = 0,
+                EffectiveModifiers = binding.Modifiers,
+                EffectiveVirtualKey = binding.VirtualKey,
+                State = HotkeyRegistrationState.Unavailable,
+                LastError = err != 0 ? err : fallbackErr
+            };
+        }
+
+        foreach (ActiveSlot? s in slotBuffer)
+        {
+            if (s is not null)
+            {
+                _slots.Add(s);
             }
         }
 

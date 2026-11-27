@@ -22,6 +22,9 @@ public static class MiniStageMath
     public const double ScreenWidthDip = 320.0;
     public const double ScreenHeightDip = 180.0;
     public const double SafeMarginDip = 3.0;
+    public const double LeftEdgeAnchorThreshold = 0.24;
+    public const double RightEdgeAnchorThreshold = 0.76;
+    public const double BottomEdgeAnchorThreshold = 0.62;
 
     public static double Clamp01(double value)
     {
@@ -40,20 +43,55 @@ public static class MiniStageMath
         double nx = Clamp01(normalizedX ?? AppearanceSettings.DefaultFloatingNormalizedX);
         double ny = Clamp01(normalizedY ?? AppearanceSettings.DefaultFloatingNormalizedY);
 
-        double travelX = Math.Max(0.0, ScreenWidthDip - islandW - 2.0 * SafeMarginDip);
-        double travelY = Math.Max(0.0, ScreenHeightDip - islandH - 2.0 * SafeMarginDip);
+        double anchorX = nx * ScreenWidthDip;
+        double desiredX = nx < LeftEdgeAnchorThreshold
+            ? anchorX
+            : (nx > RightEdgeAnchorThreshold ? anchorX - islandW : anchorX - islandW * 0.5);
 
-        return (SafeMarginDip + nx * travelX, SafeMarginDip + ny * travelY);
+        double anchorY = ny * ScreenHeightDip;
+        double desiredY = ny > BottomEdgeAnchorThreshold
+            ? anchorY - islandH
+            : anchorY;
+
+        double maxLeft = Math.Max(SafeMarginDip, ScreenWidthDip - islandW - SafeMarginDip);
+        double maxTop = Math.Max(SafeMarginDip, ScreenHeightDip - islandH - SafeMarginDip);
+
+        return (Math.Clamp(desiredX, SafeMarginDip, maxLeft), Math.Clamp(desiredY, SafeMarginDip, maxTop));
     }
 
     public static (double NormalizedX, double NormalizedY) ToNormalized(double stageX, double stageY, double islandW, double islandH)
     {
-        double travelX = Math.Max(1.0, ScreenWidthDip - islandW - 2.0 * SafeMarginDip);
-        double travelY = Math.Max(1.0, ScreenHeightDip - islandH - 2.0 * SafeMarginDip);
+        double maxLeft = Math.Max(SafeMarginDip, ScreenWidthDip - islandW - SafeMarginDip);
+        double maxTop = Math.Max(SafeMarginDip, ScreenHeightDip - islandH - SafeMarginDip);
 
-        double nx = Round3(Clamp01((stageX - SafeMarginDip) / travelX));
-        double ny = Round3(Clamp01((stageY - SafeMarginDip) / travelY));
-        return (nx, ny);
+        double left = Math.Clamp(stageX, SafeMarginDip, maxLeft);
+        double right = left + islandW;
+        double top = Math.Clamp(stageY, SafeMarginDip, maxTop);
+        double bottom = top + islandH;
+
+        double leftLimit = LeftEdgeAnchorThreshold * ScreenWidthDip;
+        double rightLimit = RightEdgeAnchorThreshold * ScreenWidthDip;
+
+        double rawNx;
+        if (left < leftLimit)
+        {
+            rawNx = Math.Clamp(left / ScreenWidthDip, 0.0, LeftEdgeAnchorThreshold - 0.001);
+        }
+        else if (right > rightLimit)
+        {
+            rawNx = Math.Clamp(right / ScreenWidthDip, RightEdgeAnchorThreshold + 0.001, 1.0);
+        }
+        else
+        {
+            rawNx = Math.Clamp(((left + right) * 0.5) / ScreenWidthDip, LeftEdgeAnchorThreshold, RightEdgeAnchorThreshold);
+        }
+
+        double bottomLimit = BottomEdgeAnchorThreshold * ScreenHeightDip;
+        double rawNy = bottom > bottomLimit
+            ? Math.Clamp(bottom / ScreenHeightDip, BottomEdgeAnchorThreshold + 0.001, 1.0)
+            : Math.Clamp(top / ScreenHeightDip, 0.0, BottomEdgeAnchorThreshold);
+
+        return (Round3(rawNx), Round3(rawNy));
     }
 
     public static GlassShape ResolveEffectiveShape(AppearanceSettings appearance) =>
@@ -72,8 +110,8 @@ public static class MiniStageMath
     public static string DescribeHorizontalGrowthAnchor(double? normalizedX)
     {
         double nx = Clamp01(normalizedX ?? AppearanceSettings.DefaultFloatingNormalizedX);
-        if (nx <= 0.30) return "左锚向右延展";
-        if (nx >= 0.70) return "右锚向左延展";
+        if (nx < LeftEdgeAnchorThreshold) return "左锚向右延展";
+        if (nx > RightEdgeAnchorThreshold) return "右锚向左延展";
         return "居中对称延展";
     }
 

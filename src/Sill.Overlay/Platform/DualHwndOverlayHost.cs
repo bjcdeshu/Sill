@@ -808,7 +808,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
         if (freezeDragDimensions)
         {
-            passiveDesiredWidthPx = _dragLatchedDesiredLyricWidthPx;
+            double dpiRatio = Math.Max(0.25, monitor.ScaleFactor) / Math.Max(0.25, _dragInitialScaleFactor);
+            passiveDesiredWidthPx = _dragLatchedDesiredLyricWidthPx * dpiRatio;
             hasSecondLine = _dragLatchedHasSecondLine;
             effectiveCompactMode = _dragLatchedCompactMode;
         }

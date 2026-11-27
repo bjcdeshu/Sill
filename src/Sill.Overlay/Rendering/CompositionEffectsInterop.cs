@@ -192,10 +192,11 @@ public static unsafe class CompositionEffectsInterop
         byte g = (byte)(smokyTintArgb >> 8);
         byte b = (byte)smokyTintArgb;
 
-        // 1. Explicit Acrylic Blur OFF or 100% Solid Classic Black (alpha == 255): zero-cost ColorBrush!
-        if (!glassBlurEnabled || a == 255)
+        // 1. Explicit Acrylic Blur OFF or >= 98% Solid Classic Black (alpha >= 250): zero-cost ColorBrush!
+        if (!glassBlurEnabled || a >= 250)
         {
-            var directColor = Windows.UI.Color.FromArgb(a, r, g, b);
+            byte solidOrTintedAlpha = a >= 250 ? (byte)255 : a;
+            var directColor = Windows.UI.Color.FromArgb(solidOrTintedAlpha, r, g, b);
             return new LiquidGlassBrushBundle(
                 compositor.CreateColorBrush(directColor),
                 HostBackdrop: null,

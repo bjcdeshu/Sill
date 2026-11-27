@@ -788,9 +788,10 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
         int timeoutMs,
         CancellationToken cancel)
     {
+        int musicuBudgetMs = Math.Clamp(timeoutMs / 2, 600, 1800);
         List<QqRawSong> songs = Environment.TickCount64 < Interlocked.Read(ref _musicuThrottleUntilTick64)
             ? new List<QqRawSong>()
-            : await TrySearchDesktopMusicuAsync(query, timeoutMs, cancel).ConfigureAwait(false);
+            : await TrySearchDesktopMusicuAsync(query, Math.Min(timeoutMs, musicuBudgetMs), cancel).ConfigureAwait(false);
         if (songs.Count == 0)
         {
             songs = await TrySearchLegacyEndpointAsync(
@@ -1203,7 +1204,7 @@ internal sealed class QqMusicProviderClient : ILyricProviderClient
 
         // If QRC returned a fake "此歌曲为没有填词的纯音乐" stub while plain LRC actually has timed lyrics, prefer real LRC.
         if (qrcDoc is { Sync: SyncLevel.Instrumental } &&
-            lrcDoc is { Sync: SyncLevel.LineSynced or SyncLevel.SyllableSynced, Lines.Count: > 3 })
+            lrcDoc is { Sync: SyncLevel.LineSynced or SyncLevel.SyllableSynced, Lines.Count: > 0 })
         {
             return lrcDoc;
         }

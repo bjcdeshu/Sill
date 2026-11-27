@@ -165,11 +165,21 @@ public sealed class SceneCoordinator : IDisposable
         }
         _started = true;
 
-        // 1. Load persisted UserState
+        // 1. Load persisted UserState, apply v1->v2 75%->100% upgrade migration & sanitization, and persist if normalized
         UserState loaded = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
+        UserState normalizedStartupState = UpgradeAndSanitizeState(loaded);
+        if (loaded.Revision > 0 && normalizedStartupState != loaded)
+        {
+            if (await _stateStore.TryCommitAsync(loaded.Revision, normalizedStartupState, cancel).ConfigureAwait(false))
+            {
+                UserState persisted = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
+                normalizedStartupState = UpgradeAndSanitizeState(persisted);
+            }
+        }
+
         lock (_stateLock)
         {
-            _userState = loaded with { Settings = SanitizeSettings(loaded.Settings) };
+            _userState = normalizedStartupState;
         }
 
         // 2. First-run (or catalog-retry-pending) read-only Lyricify Fusion auto-import if 63265WXRIW.193470E81A0DE is present
@@ -204,7 +214,7 @@ public sealed class SceneCoordinator : IDisposable
         {
             _environment = _environmentWatcher.Current;
             MediaSnapshot initialMedia = _mediaService.Current;
-            ApplyMediaTransitionNoLock(initialMedia, out initialTrack, out shouldResolveInitialTrack);
+            ApplyMediaTransitionNoLock(initialMedia, out initialTrack, out shouldResolveInitialTrack, out _);
         }
 
         PublishSceneAndSyncSpectrum();
@@ -438,10 +448,12 @@ public sealed class SceneCoordinator : IDisposable
             await _mediaService.ConfigureAsync(committedSettings.Media, cancel).ConfigureAwait(false);
         }
 
-        bool lyricsPrefsChanged =
-            previousSettings.Lyrics.PreferSimplifiedChinese != committedSettings.Lyrics.PreferSimplifiedChinese ||
+        bool preferWordOrProvidersChanged =
             previousSettings.Lyrics.PreferWordSynced != committedSettings.Lyrics.PreferWordSynced ||
             !previousSettings.Lyrics.EnabledProviders.SequenceEqual(committedSettings.Lyrics.EnabledProviders);
+        bool lyricsPrefsChanged =
+            previousSettings.Lyrics.PreferSimplifiedChinese != committedSettings.Lyrics.PreferSimplifiedChinese ||
+            preferWordOrProvidersChanged;
 
         PublishSceneAndSyncSpectrum();
         SettingsChanged?.Invoke(committedSettings);
@@ -455,7 +467,7 @@ public sealed class SceneCoordinator : IDisposable
             }
             if (track is not null)
             {
-                _ = ResolveLyricsForTrackAsync(track, forceBypassCache: false);
+                _ = ResolveLyricsForTrackAsync(track, forceBypassCache: preferWordOrProvidersChanged);
             }
         }
 
@@ -521,13 +533,13 @@ public sealed class SceneCoordinator : IDisposable
                     nextOverrides[targetBindKey] = updated;
                 }
 
-                UserState nextState = current with { TrackOverrides = nextOverrides };
+                UserState nextState = UpgradeAndSanitizeState(current) with { TrackOverrides = nextOverrides };
                 if (await _stateStore.TryCommitAsync(current.Revision, nextState, cancel).ConfigureAwait(false))
                 {
                     UserState persisted = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
                     lock (_stateLock)
                     {
-                        _userState = persisted;
+                        _userState = UpgradeAndSanitizeState(persisted);
                     }
                     break;
                 }
@@ -747,6 +759,7 @@ public sealed class SceneCoordinator : IDisposable
 
         TrackMetadata? trackToResolve;
         bool shouldResolve;
+        bool forceBypassCache;
         lock (_stateLock)
         {
             // Drop stale out-of-order MediaSnapshots so an older generation never rolls back track/play state.
@@ -755,14 +768,14 @@ public sealed class SceneCoordinator : IDisposable
                 return;
             }
 
-            ApplyMediaTransitionNoLock(snapshot, out trackToResolve, out shouldResolve);
+            ApplyMediaTransitionNoLock(snapshot, out trackToResolve, out shouldResolve, out forceBypassCache);
         }
 
         PublishSceneAndSyncSpectrum();
 
         if (shouldResolve && trackToResolve is not null)
         {
-            _ = ResolveLyricsForTrackAsync(trackToResolve, forceBypassCache: false);
+            _ = ResolveLyricsForTrackAsync(trackToResolve, forceBypassCache: forceBypassCache);
         }
     }
 
@@ -828,7 +841,8 @@ public sealed class SceneCoordinator : IDisposable
     private void ApplyMediaTransitionNoLock(
         MediaSnapshot nextMedia,
         out TrackMetadata? trackToResolve,
-        out bool shouldResolve)
+        out bool shouldResolve,
+        out bool forceBypassCache)
     {
         TrackKey? prevKey = _media.Track?.Key;
         long? prevDurationMs = _media.Track?.DurationMs;
@@ -840,6 +854,7 @@ public sealed class SceneCoordinator : IDisposable
 
         trackToResolve = null;
         shouldResolve = false;
+        forceBypassCache = false;
 
         if (trackChanged)
         {
@@ -881,6 +896,7 @@ public sealed class SceneCoordinator : IDisposable
             {
                 trackToResolve = updatedTrack;
                 shouldResolve = true;
+                forceBypassCache = durationMismatched;
             }
         }
 
@@ -1095,13 +1111,13 @@ public sealed class SceneCoordinator : IDisposable
                     nextOverrides[targetKey] = updated;
                 }
 
-                UserState nextState = current with { TrackOverrides = nextOverrides };
+                UserState nextState = UpgradeAndSanitizeState(current) with { TrackOverrides = nextOverrides };
                 if (await _stateStore.TryCommitAsync(current.Revision, nextState, cancel).ConfigureAwait(false))
                 {
                     UserState persisted = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
                     lock (_stateLock)
                     {
-                        _userState = persisted;
+                        _userState = UpgradeAndSanitizeState(persisted);
                     }
                     break;
                 }
@@ -1558,6 +1574,27 @@ public sealed class SceneCoordinator : IDisposable
             {
                 GlobalOffsetMs = Math.Clamp(settings.Lyrics.GlobalOffsetMs, MinOffsetMs, MaxOffsetMs)
             }
+        };
+    }
+
+    internal static UserState UpgradeAndSanitizeState(UserState state)
+    {
+        AppSettings settings = state.Settings;
+        int nextSchema = Math.Max(state.SchemaVersion, UserState.CurrentSchemaVersion);
+
+        // Migrate v0.1.0 SchemaVersion 1 -> 2: upgrade legacy 75% default (< 85%) to the new 100% standard anchor
+        if (state.SchemaVersion < 2 && state.Revision > 0 && settings.Appearance.ScalePercent < 85)
+        {
+            settings = settings with
+            {
+                Appearance = settings.Appearance with { ScalePercent = 100 }
+            };
+        }
+
+        return state with
+        {
+            SchemaVersion = nextSchema,
+            Settings = SanitizeSettings(settings)
         };
     }
 

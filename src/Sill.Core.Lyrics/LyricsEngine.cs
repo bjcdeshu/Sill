@@ -110,16 +110,22 @@ public sealed class LyricsEngine : ILyricsEngine
                 "LocalSidecar");
         }
 
-        // 3. < 5ms Local SQLite Cache Lookup
+        // 3. < 5ms Local SQLite Cache Lookup (validating against newly known authoritative DurationMs)
         if (!forceBypassCache)
         {
             LyricDocument? cached = await _cache.TryGetByTrackKeysAsync(lookupKeys, cancel).ConfigureAwait(false);
             if (cached is not null)
             {
-                return new LyricsResolveResult(
-                    track.Key,
-                    ApplyDisplayPreferences(cached, settings.PreferSimplifiedChinese),
-                    $"CacheHit:{cached.Source.Provider}");
+                bool durationConflicted = track.DurationMs is > 0 &&
+                                          cached.InferredDurationMs is > 0 &&
+                                          Math.Abs(cached.InferredDurationMs.Value - track.DurationMs.Value) > CatalogDurationConflictToleranceMs;
+                if (!durationConflicted)
+                {
+                    return new LyricsResolveResult(
+                        track.Key,
+                        ApplyDisplayPreferences(cached, settings.PreferSimplifiedChinese),
+                        $"CacheHit:{cached.Source.Provider}");
+                }
             }
         }
 
@@ -611,16 +617,26 @@ public sealed class LyricsEngine : ILyricsEngine
 
             long? authDurationMs = context.AuthoritativeDurationMs;
             IReadOnlyList<ProviderCandidateDetail> orderedDetails = details;
-            if (context.HasAnyEnrichment && details.Count > 0)
+            if (details.Count > 0 && (context.HasAnyEnrichment || authDurationMs is > 0))
             {
                 var reenriched = new List<ProviderCandidateDetail>(details.Count);
                 for (int i = 0; i < details.Count; i++)
                 {
-                    reenriched.Add(details[i].Reevaluate(context));
+                    reenriched.Add(context.HasAnyEnrichment ? details[i].Reevaluate(context) : details[i]);
                 }
 
                 reenriched.Sort((a, b) =>
                 {
+                    if (authDurationMs is > 0)
+                    {
+                        bool conflictA = a.Candidate.DurationMs is > 0 &&
+                                         Math.Abs(a.Candidate.DurationMs.Value - authDurationMs.Value) > CatalogDurationConflictToleranceMs;
+                        bool conflictB = b.Candidate.DurationMs is > 0 &&
+                                         Math.Abs(b.Candidate.DurationMs.Value - authDurationMs.Value) > CatalogDurationConflictToleranceMs;
+                        int conflictCmp = conflictA.CompareTo(conflictB);
+                        if (conflictCmp != 0) return conflictCmp;
+                    }
+
                     int cmp = b.Candidate.MatchScore.CompareTo(a.Candidate.MatchScore);
                     if (cmp != 0) return cmp;
                     cmp = b.HasVerifiedAlbumId.CompareTo(a.HasVerifiedAlbumId);

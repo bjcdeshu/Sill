@@ -484,8 +484,10 @@ public sealed record UserState(
     IReadOnlyDictionary<string, TrackPreference> TrackOverrides,
     IReadOnlyList<string> AppliedImportFingerprints)
 {
+    public const int CurrentSchemaVersion = 2;
+
     public static UserState CreateDefault() => new(
-        SchemaVersion: 1,
+        SchemaVersion: CurrentSchemaVersion,
         Revision: 0,
         Settings: AppSettings.CreateDefault(),
         TrackOverrides: new Dictionary<string, TrackPreference>(StringComparer.Ordinal),

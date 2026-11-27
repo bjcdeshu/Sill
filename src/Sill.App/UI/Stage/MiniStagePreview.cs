@@ -349,7 +349,8 @@ public sealed class MiniStagePreview : Border, IDisposable
 
         public void ApplyState(StagePreviewState next, bool animate)
         {
-            bool dockFlipped = _state.DockMode != next.DockMode;
+            IslandDockMode prevDockMode = _state.DockMode;
+            bool dockFlipped = prevDockMode != next.DockMode;
             _state = next;
 
             if (!animate || _isDragging)
@@ -362,7 +363,7 @@ public sealed class MiniStagePreview : Border, IDisposable
                 return;
             }
 
-            if (dockFlipped && next.DockMode != IslandDockMode.Floating && _state.DockMode != IslandDockMode.Floating)
+            if (dockFlipped && next.DockMode != IslandDockMode.Floating && prevDockMode != IslandDockMode.Floating)
             {
                 // Snap X cleanly when switching between Top and Bottom bezels
                 ComputeTargetIslandMetrics(next, out double tx, out _, out _, out _, out _, out _);
@@ -473,14 +474,16 @@ public sealed class MiniStagePreview : Border, IDisposable
             {
                 double nextX = Math.Clamp(pt.X - _dragGrabOffset.X, MiniStageMath.SafeMarginDip, MiniStageMath.ScreenWidthDip - _curW - MiniStageMath.SafeMarginDip);
                 double nextY = Math.Clamp(pt.Y - _dragGrabOffset.Y, MiniStageMath.SafeMarginDip, MiniStageMath.ScreenHeightDip - _curH - MiniStageMath.SafeMarginDip);
-                (double nx, double ny) = MiniStageMath.ToNormalized(nextX, nextY, _curW, _curH);
 
+                double centerStageX = (MiniStageMath.ScreenWidthDip - _curW) * 0.5;
+                double centerStageY = (MiniStageMath.ScreenHeightDip - _curH) * 0.5;
                 bool bypassSnap = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
-                _snapGuideX = !bypassSnap && Math.Abs(nx - 0.5) <= 0.025;
-                _snapGuideY = !bypassSnap && Math.Abs(ny - 0.5) <= 0.025;
-                if (_snapGuideX) nx = 0.5;
-                if (_snapGuideY) ny = 0.5;
+                _snapGuideX = !bypassSnap && Math.Abs(nextX - centerStageX) <= 5.0;
+                _snapGuideY = !bypassSnap && Math.Abs(nextY - centerStageY) <= 4.5;
+                if (_snapGuideX) nextX = centerStageX;
+                if (_snapGuideY) nextY = centerStageY;
 
+                (double nx, double ny) = MiniStageMath.ToNormalized(nextX, nextY, _curW, _curH);
                 (_curX, _curY) = MiniStageMath.ToStage(nx, ny, _curW, _curH);
                 InvalidateVisual();
 
@@ -588,6 +591,7 @@ public sealed class MiniStagePreview : Border, IDisposable
                 ReleaseMouseCapture();
             }
             (double nx, double ny) = MiniStageMath.ToNormalized(_curX, _curY, _curW, _curH);
+            _state = _state with { FloatingNormalizedX = nx, FloatingNormalizedY = ny };
             InvalidateVisual();
             FloatingPositionDragged?.Invoke(nx, ny, true);
         }

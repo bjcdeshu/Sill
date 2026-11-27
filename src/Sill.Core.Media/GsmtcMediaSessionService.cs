@@ -738,7 +738,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                 reportedRate: selected.PlaybackRate,
                 nowQpc: anchorQpc);
 
-            ArtworkPayload? artwork = await ResolveArtworkForTrackAsync(
+            ArtworkResolutionOutcome artworkOutcome = await ResolveArtworkOutcomeForTrackAsync(
                 selected.SessionId,
                 key,
                 effectiveTrack?.Album ?? string.Empty,
@@ -769,10 +769,21 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                 selectedSessionId: selected.SessionId,
                 appId: selected.AppId,
                 track: effectiveTrack,
-                cover: artwork,
+                cover: artworkOutcome.Artwork,
                 clock: nextClock,
                 controls: selected.Controls,
                 sessions: summaries);
+
+            // Arm or cancel follow-up artwork probes AFTER _current is published so an immediate +150ms probe never sees a stale _current.Track.Key!
+            if (artworkOutcome.ShouldCancelProbes)
+            {
+                CancelArtworkProbes();
+            }
+
+            if (artworkOutcome.ShouldScheduleProbes && !string.IsNullOrEmpty(key.Value))
+            {
+                ScheduleArtworkFollowUpProbes(key, _artworkCache.TrackEnteredAtQpc);
+            }
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {
@@ -788,7 +799,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         }
     }
 
-    private async Task<ArtworkPayload?> ResolveArtworkForTrackAsync(
+    private Task<ArtworkResolutionOutcome> ResolveArtworkOutcomeForTrackAsync(
         string sessionId,
         TrackKey key,
         string album,
@@ -797,7 +808,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         long nowQpc,
         CancellationToken cancel)
     {
-        ArtworkResolutionOutcome outcome = await _artworkCache.ResolveAsync(
+        return _artworkCache.ResolveAsync(
             sessionId: sessionId,
             key: key,
             album: album,
@@ -807,19 +818,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
             hasThumbnail: thumbnail is not null,
             forceReload: forceReload,
             readThumbnailAsync: ct => CoverArtExtractor.TryReadArtworkAsync(thumbnail, ct),
-            cancel: cancel).ConfigureAwait(false);
-
-        if (outcome.ShouldCancelProbes)
-        {
-            CancelArtworkProbes();
-        }
-
-        if (outcome.ShouldScheduleProbes && !string.IsNullOrEmpty(key.Value))
-        {
-            ScheduleArtworkFollowUpProbes(key, _artworkCache.TrackEnteredAtQpc);
-        }
-
-        return outcome.Artwork;
+            cancel: cancel);
     }
 
     internal void ApplyProbedDurationForTests(TrackKey trackKey, long? probedDurationMs)
@@ -1615,6 +1614,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         private string? _previousTrackCoverHash;
         private string _previousTrackAlbum = string.Empty;
         private string? _staleCarryOverHash;
+        private bool _provisionalSameAlbumVerifyActive;
 
         public TrackKey CurrentKey => _currentKey;
         public ArtworkPayload? CurrentArtwork => _currentArtwork;
@@ -1634,6 +1634,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
             _previousTrackCoverHash = null;
             _previousTrackAlbum = string.Empty;
             _staleCarryOverHash = null;
+            _provisionalSameAlbumVerifyActive = false;
         }
 
         public async Task<ArtworkResolutionOutcome> ResolveAsync(
@@ -1680,6 +1681,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                 _currentArtwork = null;
                 _attempted = false;
                 _staleCarryOverHash = null;
+                _provisionalSameAlbumVerifyActive = false;
                 _trackEnteredAtQpc = nowQpc;
             }
             else
@@ -1758,12 +1760,34 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
 
             // Fresh distinct cover hash arrived (or explicit matching non-empty Album): accept immediately!
             _staleCarryOverHash = null;
+            bool sameHashAsPrevious = !string.IsNullOrEmpty(_previousTrackCoverHash) &&
+                                      string.Equals(loaded.IdentityHash, _previousTrackCoverHash, StringComparison.Ordinal);
+
+            if (!sameTrack && hasMatchingNonEmptyAlbum && sameHashAsPrevious)
+            {
+                _currentArtwork = loaded;
+                _provisionalSameAlbumVerifyActive = true;
+                return new ArtworkResolutionOutcome(
+                    Artwork: _currentArtwork,
+                    ShouldScheduleProbes: true,
+                    ShouldCancelProbes: false);
+            }
+
+            if (sameTrack && _provisionalSameAlbumVerifyActive && sameHashAsPrevious && elapsedSinceTrackStartMs < StaleCarryOverAcceptAfterMs)
+            {
+                _currentArtwork = loaded;
+                return new ArtworkResolutionOutcome(
+                    Artwork: _currentArtwork,
+                    ShouldScheduleProbes: false,
+                    ShouldCancelProbes: false);
+            }
+
+            _provisionalSameAlbumVerifyActive = false;
             _currentArtwork = loaded;
-            bool scheduleForSameAlbumVerify = !sameTrack && hasMatchingNonEmptyAlbum && matchesPreviousTrackCover;
             return new ArtworkResolutionOutcome(
                 Artwork: _currentArtwork,
-                ShouldScheduleProbes: scheduleForSameAlbumVerify,
-                ShouldCancelProbes: !scheduleForSameAlbumVerify);
+                ShouldScheduleProbes: false,
+                ShouldCancelProbes: true);
         }
     }
 

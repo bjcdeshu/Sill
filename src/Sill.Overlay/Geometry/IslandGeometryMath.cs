@@ -112,7 +112,7 @@ public readonly record struct FloatingAnchorCoordinate(
 /// </summary>
 public static class IslandGeometryMath
 {
-    // Calibrated so ScalePercent = 75 at 125% DPI (s = 1.25) yields 40 even-snapped physical px (~38-40px baseline).
+    // Calibrated so ScalePercent = 100 is the standard user-comfortable baseline (ScalePercent = 75 yields ~40px compact height at 125% DPI).
     public const double BaseSingleLineHeightDip = 41.6;
     public const double BaseTwoLineHeightDip = 57.6;
     public const double BaseExpandedHeaderDip = 36.0;
