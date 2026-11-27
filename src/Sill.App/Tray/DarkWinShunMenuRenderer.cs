@@ -7,10 +7,10 @@ namespace Sill.App.Tray;
 
 internal sealed class DarkWinShunColorTable : ProfessionalColorTable
 {
-    private static readonly Color SurfaceBg = Color.FromArgb(0x20, 0x20, 0x20);
-    private static readonly Color HoverBg = Color.FromArgb(0x2E, 0x2E, 0x33);
+    private static readonly Color SurfaceBg = Color.FromArgb(0x1E, 0x1E, 0x24);
+    private static readonly Color HoverBg = Color.FromArgb(0x2C, 0x2C, 0x35);
     private static readonly Color BorderHairline = Color.FromArgb(34, 255, 255, 255);
-    private static readonly Color DividerLine = Color.FromArgb(24, 255, 255, 255);
+    private static readonly Color DividerLine = Color.FromArgb(22, 255, 255, 255);
 
     public DarkWinShunColorTable()
     {
@@ -30,20 +30,20 @@ internal sealed class DarkWinShunColorTable : ProfessionalColorTable
     public override Color ImageMarginGradientEnd => SurfaceBg;
     public override Color SeparatorDark => DividerLine;
     public override Color SeparatorLight => Color.Transparent;
-    public override Color CheckBackground => Color.FromArgb(0x32, 0x34, 0x3C);
-    public override Color CheckSelectedBackground => Color.FromArgb(0x3A, 0x3D, 0x46);
-    public override Color CheckPressedBackground => Color.FromArgb(0x3A, 0x3D, 0x46);
+    public override Color CheckBackground => Color.FromArgb(0x32, 0x34, 0x3E);
+    public override Color CheckSelectedBackground => Color.FromArgb(0x3A, 0x3D, 0x48);
+    public override Color CheckPressedBackground => Color.FromArgb(0x3A, 0x3D, 0x48);
 }
 
 internal sealed class DarkWinShunMenuRenderer : ToolStripProfessionalRenderer
 {
-    private static readonly Color SurfaceBg = Color.FromArgb(0x20, 0x20, 0x20);
-    private static readonly Color HoverPillFill = Color.FromArgb(0x2C, 0x2C, 0x30);
+    private static readonly Color SurfaceBg = Color.FromArgb(0x1E, 0x1E, 0x24);
+    private static readonly Color HoverPillFill = Color.FromArgb(0x2C, 0x2C, 0x35);
     private static readonly Color HoverPillBorder = Color.FromArgb(32, 255, 255, 255);
     private static readonly Color OuterBorderColor = Color.FromArgb(36, 255, 255, 255);
-    private static readonly Color DividerColor = Color.FromArgb(24, 255, 255, 255);
+    private static readonly Color DividerColor = Color.FromArgb(22, 255, 255, 255);
     private static readonly Color TextPrimary = Color.FromArgb(0xF2, 0xF2, 0xF5);
-    private static readonly Color TextDisabled = Color.FromArgb(0x88, 0x88, 0x92);
+    private static readonly Color TextDisabled = Color.FromArgb(0x80, 0x80, 0x8C);
     private static readonly Color AccentCheck = Color.FromArgb(0x7D, 0xD3, 0xFC);
 
     public DarkWinShunMenuRenderer() : base(new DarkWinShunColorTable())
@@ -88,7 +88,7 @@ internal sealed class DarkWinShunMenuRenderer : ToolStripProfessionalRenderer
 
     protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
     {
-        e.ArrowColor = e.Item?.Enabled == true ? Color.FromArgb(0xB8, 0xB8, 0xC2) : TextDisabled;
+        e.ArrowColor = e.Item?.Enabled == true ? Color.FromArgb(0xB8, 0xB8, 0xC4) : TextDisabled;
         base.OnRenderArrow(e);
     }
 
