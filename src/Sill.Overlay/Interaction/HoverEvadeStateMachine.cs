@@ -22,7 +22,8 @@ public readonly record struct CursorObservation(
     int ScreenX,
     int ScreenY,
     bool MouseButtonDown,
-    HotModifiers HeldModifiers);
+    HotModifiers HeldModifiers,
+    bool ForeignKeyDown = false);
 
 public readonly record struct HoverVanishVisualSample(
     float TranslateYPx,
@@ -40,19 +41,23 @@ public readonly record struct HoverMachineDecision(
     RectPx KeepOutBoxScreenPx);
 
 /// <summary>
-/// Tri-mode anti-flicker adaptive hover-evade, Ctrl+Hover transport, and Floating lock/unlock state machine:
+/// Tri-mode anti-flicker adaptive hover-evade &amp; chord-safe zero-motion Ctrl Skip+Drag state machine:
 /// - High-resolution QPC millisecond clock (zero 15.6ms TickCount64 quantization at 240Hz).
-/// - Adaptive cadence: 0 wakeups when dormant/suppressed, 200ms far, 8ms (120Hz) in dock/pill near-zone.
-/// - Swept-segment hit test between consecutive samples so fast flicks never skip the island.
-/// - Asymmetric song-wide W_max KeepOut hysteresis (edge-anchor-aware in Floating mode) + strobe backoff + drag-lock.
-/// - Unlocked Floating mode keeps HWND_Input active over the pill silhouette without hover-vanishing so users can drag freely.
+/// - Passive Floating mode is 100% 0.0ms click-through + OpticalDissolve hover-evade (identical to docked modes).
+/// - Chord-safe zero-motion Ctrl summon across all 3 dock modes: 200ms stationary hold inside keepOutBox/enterBox
+///   (even after vanishing into GhostClickThrough!), 120ms approach hold, instant contamination abort/collapse on
+///   foreign keys (Ctrl+C/Ctrl+S), extra modifiers, mouse buttons, or WM_MOUSEWHEEL forwarding.
+/// - Unified 240Hz floating drag: pointerCaptureActive keeps MiniPlayerExpanded alive on mid-drag Ctrl release,
+///   and NotifyDragCommitted latches postDropNoEvade until cursor exits enterBox once.
 /// </summary>
 public sealed class HoverEvadeStateMachine
 {
     public const int NearZoneHeightPx = 240;
     public const int FarPollIntervalMs = 200;
     public const int NearPollIntervalMs = 8;
+    public const int GhostInKeepOutPollIntervalMs = 33;
     public const int RestingGhostPollIntervalMs = 100;
+    public const int StationarySummonMinHoldMs = 200;
 
     public const int SlideOutDurationMs = 160;
     public const int SlideInDurationMs = 210;
@@ -78,13 +83,14 @@ public sealed class HoverEvadeStateMachine
 
     private bool _prevMouseButtonDown;
     private double _lastMouseButtonUpMs = -100_000.0;
-    private bool _wasFloatingUnlocked;
 
     private bool _modifierWasHeld;
     private double _modifierDownMs;
-    private int _modifierDownX;
-    private int _modifierDownY;
-    private double _modifierMaxDisplacementPx;
+    private bool _modifierInsideAtDown;
+    private bool _modifierContaminated;
+    private bool _summonedThisModifierHold;
+    private bool _interactedDuringExpanded;
+    private bool _postDropNoEvade;
 
     private double? _enterHoverSinceMs;
     private double? _outsideKeepOutSinceMs;
@@ -96,6 +102,7 @@ public sealed class HoverEvadeStateMachine
 
     public OverlayInteractionState State => _state;
     public int SongWideMaxWidthPx => _songWideMaxWidthPx;
+    public bool IsPostDropNoEvadeActive => _postDropNoEvade;
 
     public void NotifyTrackAndSongMaxWidth(
         string? trackKey,
@@ -121,6 +128,28 @@ public sealed class HoverEvadeStateMachine
         }
     }
 
+    public void NotifyExpandedInteraction()
+    {
+        _interactedDuringExpanded = true;
+    }
+
+    public void NotifyDragCommitted(double nowMs)
+    {
+        _interactedDuringExpanded = true;
+        _postDropNoEvade = true;
+        _lastMouseButtonUpMs = nowMs;
+    }
+
+    public void NotifyWheelCollapsed(double nowMs, bool shouldEvadeIntoKeepOut)
+    {
+        _modifierContaminated = true;
+        _summonedThisModifierHold = true;
+        if (_state == OverlayInteractionState.MiniPlayerExpanded || _state == OverlayInteractionState.SummonArmed)
+        {
+            ExitExpanded(nowMs, shouldEvadeIntoKeepOut);
+        }
+    }
+
     public void NotifyPointerLeftInputWindow(double nowMs, bool shouldEvadeIntoKeepOut)
     {
         if (_state == OverlayInteractionState.MiniPlayerExpanded)
@@ -142,7 +171,7 @@ public sealed class HoverEvadeStateMachine
         RectPx? pendingWiderPillScreenPx = null,
         IslandDockMode dockMode = IslandDockMode.Bottom,
         HorizontalGrowthAnchor horizontalAnchor = HorizontalGrowthAnchor.Center,
-        bool isFloatingUnlocked = false)
+        bool pointerCaptureActive = false)
     {
         double s = dpiScale > 0.25 ? dpiScale : 1.0;
 
@@ -187,49 +216,19 @@ public sealed class HoverEvadeStateMachine
             _lastMouseButtonUpMs = obs.NowMs;
         }
         _prevMouseButtonDown = obs.MouseButtonDown;
-        bool dragLocked = obs.MouseButtonDown || (obs.NowMs - _lastMouseButtonUpMs) < DragReleaseLockoutMs;
+        bool dragLocked = !pointerCaptureActive && (obs.MouseButtonDown || (obs.NowMs - _lastMouseButtonUpMs) < DragReleaseLockoutMs);
 
-        // 3. Track summon modifier hold duration & motion since modifier pressed
-        bool summonConfigured = behavior.MiniPlayerModifier != HotModifiers.None;
-        bool modifierHeld = summonConfigured && (obs.HeldModifiers & behavior.MiniPlayerModifier) == behavior.MiniPlayerModifier;
-        if (modifierHeld)
-        {
-            if (!_modifierWasHeld)
-            {
-                _modifierWasHeld = true;
-                _modifierDownMs = obs.NowMs;
-                _modifierDownX = obs.ScreenX;
-                _modifierDownY = obs.ScreenY;
-                _modifierMaxDisplacementPx = 0.0;
-            }
-            else
-            {
-                double dx = obs.ScreenX - _modifierDownX;
-                double dy = obs.ScreenY - _modifierDownY;
-                double dist = Math.Sqrt(dx * dx + dy * dy);
-                if (dist > _modifierMaxDisplacementPx)
-                {
-                    _modifierMaxDisplacementPx = dist;
-                }
-            }
-        }
-        else
-        {
-            _modifierWasHeld = false;
-            _modifierMaxDisplacementPx = 0.0;
-        }
-
-        bool modifierHoldSatisfied = modifierHeld && (obs.NowMs - _modifierDownMs) >= Math.Max(0, behavior.MiniPlayerHoldMs);
-        bool modifierMotionSatisfied = _modifierMaxDisplacementPx >= Math.Max(0, behavior.MiniPlayerMinMovePx);
-
-        // 4. Construct tri-mode EnterBox E(t) and edge-aware song-wide KeepOutBox K
+        // 3. Construct tri-mode EnterBox E(t) and edge-aware song-wide KeepOutBox K
         RectPx enterBox = BuildEnterBox(livePillScreenPx, monitorBoundsPx, dockMode, s);
         RectPx keepOutBox = BuildKeepOutBox(livePillScreenPx, monitorBoundsPx, dockMode, horizontalAnchor, s);
+        RectPx summonHitBox = (_state is OverlayInteractionState.EvadingOut or OverlayInteractionState.GhostClickThrough)
+            ? keepOutBox
+            : enterBox;
 
         bool cursorInsideExpandedIsland = expandedIslandScreenPx.Contains(obs.ScreenX, obs.ScreenY);
         bool inNearZone = IsPointInNearZone(obs.ScreenX, obs.ScreenY, monitorBoundsPx, expandedIslandScreenPx, dockMode);
 
-        // 5. Scene suppression immediately enters PausedDormant with 0 wakeups
+        // 4. Scene suppression immediately enters PausedDormant with 0 wakeups
         if (sceneSuppressed)
         {
             _state = OverlayInteractionState.PausedDormant;
@@ -237,6 +236,11 @@ public sealed class HoverEvadeStateMachine
             _enterHoverSinceMs = null;
             _outsideKeepOutSinceMs = null;
             _hasEnteredExpandedIsland = false;
+            _interactedDuringExpanded = false;
+            _postDropNoEvade = false;
+            _modifierWasHeld = false;
+            _modifierContaminated = false;
+            _summonedThisModifierHold = false;
             _prevX = obs.ScreenX;
             _prevY = obs.ScreenY;
             return new HoverMachineDecision(
@@ -249,6 +253,57 @@ public sealed class HoverEvadeStateMachine
                 KeepOutBoxScreenPx: keepOutBox);
         }
 
+        // 5. Track chord-safe zero-motion summon modifier state
+        bool summonConfigured = behavior.MiniPlayerModifier != HotModifiers.None;
+        bool modifierHeld = summonConfigured && (obs.HeldModifiers & behavior.MiniPlayerModifier) == behavior.MiniPlayerModifier;
+        if (modifierHeld)
+        {
+            if (!_modifierWasHeld)
+            {
+                _modifierWasHeld = true;
+                _modifierDownMs = obs.NowMs;
+                _modifierInsideAtDown = summonHitBox.Contains(obs.ScreenX, obs.ScreenY);
+                _modifierContaminated = obs.ForeignKeyDown
+                    || obs.HeldModifiers != behavior.MiniPlayerModifier
+                    || (_state != OverlayInteractionState.MiniPlayerExpanded && obs.MouseButtonDown);
+                _summonedThisModifierHold = false;
+            }
+            else
+            {
+                if (_state == OverlayInteractionState.MiniPlayerExpanded)
+                {
+                    if (pointerCaptureActive || (cursorInsideExpandedIsland && obs.MouseButtonDown))
+                    {
+                        _interactedDuringExpanded = true;
+                    }
+
+                    if (!_interactedDuringExpanded && !pointerCaptureActive &&
+                        (obs.ForeignKeyDown || obs.HeldModifiers != behavior.MiniPlayerModifier))
+                    {
+                        _modifierContaminated = true;
+                    }
+                }
+                else
+                {
+                    _modifierContaminated |= obs.ForeignKeyDown
+                        || obs.MouseButtonDown
+                        || obs.HeldModifiers != behavior.MiniPlayerModifier;
+                }
+
+                if (!summonHitBox.Contains(obs.ScreenX, obs.ScreenY))
+                {
+                    _summonedThisModifierHold = false;
+                }
+            }
+        }
+        else
+        {
+            _modifierWasHeld = false;
+            _modifierInsideAtDown = false;
+            _modifierContaminated = false;
+            _summonedThisModifierHold = false;
+        }
+
         // External hotkey / interactive lock forces MiniPlayerExpanded
         if (forceExpandedByScene)
         {
@@ -258,22 +313,17 @@ public sealed class HoverEvadeStateMachine
                 _stateEnteredMs = obs.NowMs;
                 _transitionStartProgress = 0.0f;
                 _hasEnteredExpandedIsland = cursorInsideExpandedIsland;
+                _interactedDuringExpanded = false;
             }
             _prevX = obs.ScreenX;
             _prevY = obs.ScreenY;
             return BuildDecision(
                 obs, behavior, enterBox, keepOutBox, cursorActive, inNearZone,
-                forceExpandedByScene: true, cursorInsideExpandedIsland, isFloatingUnlocked);
+                forceExpandedByScene: true, cursorInsideExpandedIsland, pointerCaptureActive,
+                cleanModifierHeld: modifierHeld && !_modifierContaminated);
         }
 
-        if (_wasFloatingUnlocked != isFloatingUnlocked)
-        {
-            _wasFloatingUnlocked = isFloatingUnlocked;
-            _prevX = obs.ScreenX;
-            _prevY = obs.ScreenY;
-        }
-
-        // Evaluate point & swept-segment hits (only count swept-segment when cursor crossed enterBox from outside!)
+        // Evaluate point & swept-segment hits
         bool pointInEnter = enterBox.Contains(obs.ScreenX, obs.ScreenY);
         bool sweptHitEnter = !enterBox.Contains(_prevX, _prevY)
             && SegmentIntersectsRect(_prevX, _prevY, obs.ScreenX, obs.ScreenY, enterBox);
@@ -281,26 +331,26 @@ public sealed class HoverEvadeStateMachine
             && pendingWiderPillScreenPx is { } widerPill
             && BuildEnterBox(widerPill, monitorBoundsPx, dockMode, s).Contains(obs.ScreenX, obs.ScreenY);
 
-        bool canSummonNow = modifierHoldSatisfied && modifierMotionSatisfied && !dragLocked && (pointInEnter || sweptHitEnter);
-        bool effectiveHoverHide = behavior.HoverHide && !isFloatingUnlocked;
+        int requiredHoldMs = _modifierInsideAtDown
+            ? Math.Max(behavior.MiniPlayerHoldMs, StationarySummonMinHoldMs)
+            : Math.Max(0, behavior.MiniPlayerHoldMs);
+
+        bool cleanModifierHeld = modifierHeld && !_modifierContaminated;
+        bool summonReady = cleanModifierHeld
+            && !_summonedThisModifierHold
+            && !dragLocked
+            && (summonHitBox.Contains(obs.ScreenX, obs.ScreenY) || sweptHitEnter)
+            && (obs.NowMs - _modifierDownMs) >= requiredHoldMs;
+
+        bool effectiveHoverHide = behavior.HoverHide;
 
         int evadeOutMs = effectiveVanish == VanishStyle.OpticalDissolve ? DissolveOutDurationMs : SlideOutDurationMs;
         int recoverInMs = effectiveVanish == VanishStyle.OpticalDissolve ? DissolveInDurationMs : SlideInDurationMs;
 
-        // If unlocked floating mode was just activated while hidden/evading, immediately reveal so the user can drag it!
-        if (isFloatingUnlocked && _state is OverlayInteractionState.PausedDormant or OverlayInteractionState.EvadingOut or OverlayInteractionState.GhostClickThrough or OverlayInteractionState.RecoveringIn)
-        {
-            _state = OverlayInteractionState.DockedActive;
-            _transitionStartProgress = 0.0f;
-            _stateEnteredMs = obs.NowMs;
-            _enterHoverSinceMs = null;
-            _outsideKeepOutSinceMs = null;
-        }
-
         // Wake from PausedDormant
         if (_state == OverlayInteractionState.PausedDormant)
         {
-            if (effectiveHoverHide && cursorActive && keepOutBox.Contains(obs.ScreenX, obs.ScreenY))
+            if (effectiveHoverHide && cursorActive && !cleanModifierHeld && keepOutBox.Contains(obs.ScreenX, obs.ScreenY))
             {
                 _state = OverlayInteractionState.GhostClickThrough;
                 _transitionStartProgress = 1.0f;
@@ -318,13 +368,19 @@ public sealed class HoverEvadeStateMachine
         {
             case OverlayInteractionState.DockedActive:
             {
-                if (canSummonNow)
+                if (_postDropNoEvade && !pointInEnter && !sweptHitEnter)
+                {
+                    _postDropNoEvade = false;
+                }
+
+                if (summonReady)
                 {
                     EnterExpanded(obs.NowMs, cursorInsideExpandedIsland);
                     break;
                 }
 
-                if (modifierHoldSatisfied && !dragLocked && inNearZone)
+                // Suppress starting EvadingOut while clean summon modifier is held!
+                if (cleanModifierHeld && !dragLocked && inNearZone)
                 {
                     _state = OverlayInteractionState.SummonArmed;
                     _stateEnteredMs = obs.NowMs;
@@ -332,7 +388,11 @@ public sealed class HoverEvadeStateMachine
                     break;
                 }
 
-                if (effectiveHoverHide && cursorActive && (pointInEnter || sweptHitEnter || pendingWidthHitsActiveCursor))
+                if (!_postDropNoEvade
+                    && !cleanModifierHeld
+                    && effectiveHoverHide
+                    && cursorActive
+                    && (pointInEnter || sweptHitEnter || pendingWidthHitsActiveCursor))
                 {
                     if (behavior.HoverEnterDelayMs <= 0)
                     {
@@ -356,9 +416,15 @@ public sealed class HoverEvadeStateMachine
 
             case OverlayInteractionState.SummonArmed:
             {
-                if (dragLocked || !modifierHeld || !inNearZone)
+                if (summonReady)
                 {
-                    if (effectiveHoverHide && cursorActive && pointInEnter && !modifierHeld)
+                    EnterExpanded(obs.NowMs, cursorInsideExpandedIsland);
+                    break;
+                }
+
+                if (dragLocked || !cleanModifierHeld || !inNearZone)
+                {
+                    if (!_postDropNoEvade && effectiveHoverHide && cursorActive && pointInEnter && !cleanModifierHeld)
                     {
                         StartEvadeOut(obs.NowMs, currentVanishProgress: 0.0f);
                     }
@@ -367,19 +433,13 @@ public sealed class HoverEvadeStateMachine
                         _state = OverlayInteractionState.DockedActive;
                         _stateEnteredMs = obs.NowMs;
                     }
-                    break;
-                }
-
-                if (modifierMotionSatisfied && (pointInEnter || sweptHitEnter))
-                {
-                    EnterExpanded(obs.NowMs, cursorInsideExpandedIsland);
                 }
                 break;
             }
 
             case OverlayInteractionState.EvadingOut:
             {
-                if (canSummonNow)
+                if (summonReady)
                 {
                     EnterExpanded(obs.NowMs, cursorInsideExpandedIsland);
                     break;
@@ -404,7 +464,7 @@ public sealed class HoverEvadeStateMachine
                     break;
                 }
 
-                if (canSummonNow)
+                if (summonReady)
                 {
                     EnterExpanded(obs.NowMs, cursorInsideExpandedIsland);
                     break;
@@ -429,14 +489,14 @@ public sealed class HoverEvadeStateMachine
 
             case OverlayInteractionState.RecoveringIn:
             {
-                if (canSummonNow)
+                if (summonReady)
                 {
                     EnterExpanded(obs.NowMs, cursorInsideExpandedIsland);
                     break;
                 }
 
                 float curProgress = EvaluateVanishProgress(obs.NowMs, evadeOutMs, recoverInMs);
-                if (effectiveHoverHide && cursorActive && (pointInEnter || sweptHitEnter))
+                if (!cleanModifierHeld && effectiveHoverHide && cursorActive && (pointInEnter || sweptHitEnter))
                 {
                     StartEvadeOut(obs.NowMs, currentVanishProgress: curProgress);
                     break;
@@ -453,19 +513,38 @@ public sealed class HoverEvadeStateMachine
 
             case OverlayInteractionState.MiniPlayerExpanded:
             {
+                // Keep MiniPlayerExpanded locked alive during active button press or 240Hz floating drag even if Ctrl is released!
+                if (pointerCaptureActive)
+                {
+                    _interactedDuringExpanded = true;
+                    break;
+                }
+
+                // Instant collapse if contaminated (e.g., Ctrl+C / Ctrl+S) before any button/drag interaction!
+                if (_modifierContaminated && !_interactedDuringExpanded)
+                {
+                    ExitExpanded(obs.NowMs, effectiveHoverHide && cursorActive && keepOutBox.Contains(obs.ScreenX, obs.ScreenY));
+                    break;
+                }
+
                 if (cursorInsideExpandedIsland)
                 {
                     _hasEnteredExpandedIsland = true;
                 }
                 else
                 {
+                    bool holdingInKeepOutBeforeEntry = !_hasEnteredExpandedIsland
+                        && cleanModifierHeld
+                        && !obs.MouseButtonDown
+                        && (keepOutBox.Contains(obs.ScreenX, obs.ScreenY) || pointInEnter);
+
                     bool stillApproachingFromRim = !_hasEnteredExpandedIsland
-                        && modifierHeld
+                        && cleanModifierHeld
                         && !obs.MouseButtonDown
                         && pointInEnter
                         && (obs.NowMs - _stateEnteredMs) < InputCollapseDelayMs;
 
-                    if (!stillApproachingFromRim)
+                    if (!holdingInKeepOutBeforeEntry && !stillApproachingFromRim)
                     {
                         ExitExpanded(obs.NowMs, effectiveHoverHide && cursorActive && keepOutBox.Contains(obs.ScreenX, obs.ScreenY));
                     }
@@ -478,7 +557,7 @@ public sealed class HoverEvadeStateMachine
         _prevY = obs.ScreenY;
         return BuildDecision(
             obs, behavior, enterBox, keepOutBox, cursorActive, inNearZone,
-            forceExpandedByScene: false, cursorInsideExpandedIsland, isFloatingUnlocked);
+            forceExpandedByScene: false, cursorInsideExpandedIsland, pointerCaptureActive, cleanModifierHeld);
     }
 
     public HoverVanishVisualSample EvaluateVisualSample(
@@ -496,7 +575,7 @@ public sealed class HoverEvadeStateMachine
         int recoverInMs = effectiveStyle == VanishStyle.OpticalDissolve ? DissolveInDurationMs : SlideInDurationMs;
 
         float p = EvaluateVanishProgress(nowMs, evadeOutMs, recoverInMs);
-        float rimBoost = _state == OverlayInteractionState.SummonArmed ? 1.65f : 1.0f;
+        float rimBoost = _state == OverlayInteractionState.SummonArmed ? 1.35f : 1.0f;
 
         if (effectiveStyle == VanishStyle.OpticalDissolve)
         {
@@ -688,6 +767,7 @@ public sealed class HoverEvadeStateMachine
         _enterHoverSinceMs = null;
         _outsideKeepOutSinceMs = null;
         _hasEnteredExpandedIsland = false;
+        _interactedDuringExpanded = false;
     }
 
     private void StartRecoverIn(double nowMs, float currentVanishProgress)
@@ -706,12 +786,21 @@ public sealed class HoverEvadeStateMachine
         _enterHoverSinceMs = null;
         _outsideKeepOutSinceMs = null;
         _hasEnteredExpandedIsland = cursorInsideExpandedIsland;
+        _interactedDuringExpanded = false;
+        _summonedThisModifierHold = true;
     }
 
     private void ExitExpanded(double nowMs, bool cursorInsideKeepOut)
     {
         _hasEnteredExpandedIsland = false;
-        if (cursorInsideKeepOut)
+        _interactedDuringExpanded = false;
+        if (_postDropNoEvade)
+        {
+            _state = OverlayInteractionState.DockedActive;
+            _stateEnteredMs = nowMs;
+            _transitionStartProgress = 0.0f;
+        }
+        else if (cursorInsideKeepOut)
         {
             StartEvadeOut(nowMs, currentVanishProgress: 0.0f);
         }
@@ -740,34 +829,44 @@ public sealed class HoverEvadeStateMachine
         bool inNearZone,
         bool forceExpandedByScene,
         bool cursorInsideExpandedIsland,
-        bool isFloatingUnlocked)
+        bool pointerCaptureActive,
+        bool cleanModifierHeld)
     {
         bool isExpanded = _state == OverlayInteractionState.MiniPlayerExpanded;
         bool isHoverHidden = _state is OverlayInteractionState.EvadingOut or OverlayInteractionState.GhostClickThrough;
 
-        // Show HWND_Input when:
-        // 1) Floating pill is unlocked (draggable anywhere via MA_NOACTIVATE), OR
-        // 2) Transport bar is expanded and cursor is inside expanded island (or InteractiveLocked / forceExpandedByScene)
-        bool shouldShowInput = isFloatingUnlocked || (isExpanded && (forceExpandedByScene || cursorInsideExpandedIsland));
+        // Show HWND_Input ONLY when MiniPlayerExpanded is active and cursor is inside expanded island
+        // (or during active pointer capture / forceExpandedByScene). Passive Floating mode is 100% 0.0ms click-through!
+        bool shouldShowInput = isExpanded && (forceExpandedByScene || pointerCaptureActive || cursorInsideExpandedIsland);
 
         int pollMs;
         if (_state == OverlayInteractionState.PausedDormant)
         {
             pollMs = 0;
         }
-        else if (!behavior.HoverHide && behavior.MiniPlayerModifier == HotModifiers.None && !isExpanded && !isFloatingUnlocked)
+        else if (!behavior.HoverHide && behavior.MiniPlayerModifier == HotModifiers.None && !isExpanded)
         {
             pollMs = 0;
         }
-        else if (isExpanded || _state is OverlayInteractionState.EvadingOut or OverlayInteractionState.RecoveringIn or OverlayInteractionState.SummonArmed)
+        else if (isExpanded
+            || pointerCaptureActive
+            || cleanModifierHeld
+            || _state is OverlayInteractionState.EvadingOut or OverlayInteractionState.RecoveringIn or OverlayInteractionState.SummonArmed)
         {
             pollMs = NearPollIntervalMs; // 8ms (120Hz)
         }
         else if (inNearZone)
         {
-            pollMs = (_state == OverlayInteractionState.GhostClickThrough && !cursorActive)
-                ? RestingGhostPollIntervalMs
-                : NearPollIntervalMs; // 8ms (120Hz) in near-zone
+            if (_state == OverlayInteractionState.GhostClickThrough && !cursorActive)
+            {
+                pollMs = keepOutBox.Contains(obs.ScreenX, obs.ScreenY)
+                    ? GhostInKeepOutPollIntervalMs // 33ms when resting inside keepOutBox so zero-motion Ctrl press wakes fast
+                    : RestingGhostPollIntervalMs;  // 100ms outside keepOutBox
+            }
+            else
+            {
+                pollMs = NearPollIntervalMs; // 8ms (120Hz) in near-zone
+            }
         }
         else
         {

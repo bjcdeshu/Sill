@@ -121,7 +121,7 @@ public static class IslandGeometryMath
     public const double FlushTabExpandedTopRadiusDip = 17.0;
     public const double MicroGapDip = 2.5;
     public const double MicroGapExpandedRadiusDip = 16.0;
-    public const double FlushGroundingShadeDip = 10.0;
+    public const double FlushGroundingShadeDip = 8.0;
     public const double BezelReflectionWidthRatio = 0.62;
     public const double FloatingScreenMarginDip = 6.0;
     public const int MaxWoledTrackDriftPx = 6;
@@ -131,11 +131,9 @@ public static class IslandGeometryMath
     public const double RightEdgeAnchorThreshold = 0.76;
     public const double BottomEdgeAnchorThreshold = 0.62;
 
-    // WinShun restrained Liquid Glass tokens
-    public const float GlassBlurSigmaDip = 18.0f;
-    public const float GlassSaturation = 1.35f;
-    public const uint DefaultDarkTintArgb = 0x8A16161A;    // rgba(22, 22, 26, 0.54)
-    public const uint AdaptiveBrightTintArgb = 0xA818181C;  // rgba(24, 24, 28, 0.66)
+    // v0.3.0 single-blur see-through Liquid Glass tokens
+    public const float GlassSaturation = 1.32f;
+    public const uint DefaultDarkTintArgb = AppearanceSettings.DefaultGlassTintArgb;
     public const byte WoledMaxSrgbByte = 0xF5;              // Peak white 0xFFF2F2F5 protection
 
     public static int SnapPx(double dip, double dpiScale)
@@ -400,10 +398,15 @@ public static class IslandGeometryMath
     /// <summary>
     /// Computes deterministic track-transition horizontal micro-shift in [-6, +6] even physical px
     /// so vertical hairlines remain integer-pixel aligned while spreading WOLED cumulative wear.
+    /// Floating mode always uses 0 drift so drag anchor round-trips remain 0.0px exact.
     /// </summary>
-    public static int ComputeTrackDriftPx(string? trackKey, int trackSequenceIndex, bool enabled)
+    public static int ComputeTrackDriftPx(
+        string? trackKey,
+        int trackSequenceIndex,
+        bool enabled,
+        IslandDockMode dockMode = IslandDockMode.Bottom)
     {
-        if (!enabled || string.IsNullOrEmpty(trackKey))
+        if (!enabled || dockMode == IslandDockMode.Floating || string.IsNullOrEmpty(trackKey))
         {
             return 0;
         }
@@ -436,7 +439,6 @@ public static class IslandGeometryMath
         double u = Math.Clamp(appearance.ScalePercent, 50, 200) / 100.0;
         IslandDockMode dockMode = Enum.IsDefined(appearance.DockMode) ? appearance.DockMode : IslandDockMode.Bottom;
         bool isFloating = dockMode == IslandDockMode.Floating;
-        bool isFloatingUnlocked = isFloating && !appearance.FloatingLocked;
 
         RectPx canvas = ComputeCanvasBounds(monitor, appearance with { DockMode = dockMode });
         (HorizontalGrowthAnchor hAnchor, VerticalGrowthAnchor vAnchor) = ResolveGrowthAnchors(appearance with { DockMode = dockMode });
@@ -496,9 +498,9 @@ public static class IslandGeometryMath
 
         int islandWidthPx = MakeEven(Math.Clamp(chromeFixedWidthPx + clampedLyricWidthPx, minIslandWidthPx, maxIslandWidthPx));
 
-        // Apply WOLED micro-drift only on center-anchored locked/bezel modes so unlocked floating drag stays pixel-exact
+        // Apply WOLED micro-drift ONLY on bezel-docked modes; Floating mode uses 0 drift so drag anchors round-trip with 0.0px jump
         int clampedDrift = 0;
-        if (!isFloatingUnlocked && hAnchor == HorizontalGrowthAnchor.Center)
+        if (!isFloating && hAnchor == HorizontalGrowthAnchor.Center)
         {
             clampedDrift = Math.Clamp(driftOffsetPx, -MaxWoledTrackDriftPx, MaxWoledTrackDriftPx);
             clampedDrift = clampedDrift >= 0 ? (clampedDrift & ~1) : -((-clampedDrift) & ~1);
@@ -728,7 +730,7 @@ public static class IslandGeometryMath
             DockMode: dockMode,
             HorizontalAnchor: hAnchor,
             VerticalAnchor: vAnchor,
-            IsFloatingUnlocked: isFloatingUnlocked);
+            IsFloatingUnlocked: false);
     }
 
     private static TransportBarLayoutPx ComputeTransportBarLayout(
@@ -771,73 +773,45 @@ public static class IslandGeometryMath
             DividerYCanvasPx: dividerYCanvasPx);
     }
 
-    public static uint ResolveEffectiveGlassTintArgb(AppearanceSettings appearance, double? backdropLuminance = null)
-    {
-        uint rawTint = appearance.GlassTintArgb;
-        uint rgb = rawTint == 0u ? 0x0016161Au : (rawTint & 0x00FFFFFFu);
-        byte alpha = (byte)(rawTint >> 24);
-
-        // Apply adaptive bright-backdrop boost ONLY when GlassBlurEnabled and alpha < 220
-        if (appearance.AdaptiveBrightBackdropTint
-            && appearance.GlassBlurEnabled
-            && alpha < 220
-            && backdropLuminance.HasValue
-            && backdropLuminance.Value > 0.72)
-        {
-            if (rawTint == DefaultDarkTintArgb)
-            {
-                return AdaptiveBrightTintArgb;
-            }
-
-            byte boostedAlpha = (byte)Math.Clamp(alpha + 30, 30, 220);
-            return ((uint)boostedAlpha << 24) | 0x0018181Cu;
-        }
-
-        return ((uint)alpha << 24) | rgb;
-    }
+    public static uint ResolveEffectiveGlassTintArgb(AppearanceSettings appearance, bool isLight = false) =>
+        SillTheme.ResolveGlassTintArgb(appearance, isLight);
 
     /// <summary>
-    /// Computes specular 1px hairline rim alpha in [0.08..0.15] scaled gracefully by glass tint opacity &amp; blur state,
-    /// or 0.0f when completely invisible backdrop (!GlassBlurEnabled &amp;&amp; alpha == 0), or luminous 0.28f when unlocked floating.
+    /// Computes the v0.3.0 dual-theme top specular hairline rim alpha (#FFFFFF):
+    /// - Dark glass (!isLight): 0.22 -&gt; 0.28 (at 35% default) -&gt; 0.16 (at 100% solid).
+    /// - Light glass (isLight): 0.85 crisp frost edge (0.60 at &gt;= 98% solid).
+    /// - Unblurred 0% alpha returns 0.0f (pure floating text).
     /// </summary>
-    public static float ComputeHairlineRimAlpha(AppearanceSettings appearance, bool isFloatingUnlocked = false, bool isFlushBezel = false)
+    public static float ComputeHairlineRimAlpha(AppearanceSettings appearance, bool isLight = false)
     {
-        if (isFloatingUnlocked)
-        {
-            return 0.28f;
-        }
-
-        byte a = (byte)(appearance.GlassTintArgb >> 24);
+        uint resolvedTint = SillTheme.ResolveGlassTintArgb(appearance, isLight);
+        byte a = (byte)(resolvedTint >> 24);
         float t = a / 255.0f;
 
-        if (!appearance.GlassBlurEnabled)
+        if (!appearance.GlassBlurEnabled && a == 0)
         {
-            if (a == 0)
-            {
-                return 0.0f;
-            }
-            if (t < 0.08f)
-            {
-                return 0.08f * (t / 0.08f);
-            }
+            return 0.0f;
         }
 
-        // Smooth bell-shaped subtlety curve within [0.08..0.15]:
-        // ~0.11 at 0% clear ice, ~0.14..0.15 at 54% standard smoky glass, ~0.095 at 100% classic solid black
-        float baseAlpha;
-        if (t <= 0.54f)
+        float p = appearance.GlassBlurEnabled
+            ? 1.0f
+            : Math.Clamp(t / 0.43f, 0.0f, 1.0f);
+
+        float rimTop;
+        if (isLight)
         {
-            float k = t / 0.54f;
-            baseAlpha = 0.11f + (isFlushBezel ? 0.04f : 0.03f) * k;
+            rimTop = t >= 0.98f ? 0.60f : 0.85f;
+        }
+        else if (t <= 0.35f)
+        {
+            rimTop = 0.22f + 0.06f * (t / 0.35f);
         }
         else
         {
-            float k = (t - 0.54f) / 0.46f;
-            float peak = isFlushBezel ? 0.15f : 0.14f;
-            baseAlpha = peak - (peak - 0.095f) * k;
+            rimTop = 0.28f - 0.12f * ((t - 0.35f) / 0.65f);
         }
 
-        return Math.Clamp(baseAlpha, 0.08f, 0.15f);
+        return Math.Clamp(rimTop * p, 0.0f, 0.95f);
     }
 
     public static Color4 ArgbToColor4(uint argb, bool clampWoledPeak = false, float opacityMultiplier = 1.0f)

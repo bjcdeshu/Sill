@@ -114,6 +114,17 @@ public sealed class OverlayController : IOverlayController
         }
     }
 
+    public int CurrentLineSurfacePaddingPx
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host?.CurrentLineSurfacePaddingPx ?? 0;
+            }
+        }
+    }
+
     public void SimulateFloatingDrag(int startScreenX, int startScreenY, int endScreenX, int endScreenY)
     {
         DualHwndOverlayHost? host;
@@ -156,17 +167,6 @@ public sealed class OverlayController : IOverlayController
             host = _host;
         }
         host?.EndFloatingDragStepOnSta();
-    }
-
-    public void SimulateFloatingRightClick(HotModifiers modifiers = HotModifiers.None)
-    {
-        DualHwndOverlayHost? host;
-        lock (_lifecycleGate)
-        {
-            if (_disposed) return;
-            host = _host;
-        }
-        host?.SimulateFloatingRightClickOnSta(modifiers);
     }
 
     public void Start()

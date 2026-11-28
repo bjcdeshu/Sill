@@ -43,8 +43,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private const uint WM_MOUSEMOVE = 0x0200;
     private const uint WM_LBUTTONDOWN = 0x0201;
     private const uint WM_LBUTTONUP = 0x0202;
-    private const uint WM_RBUTTONDOWN = 0x0204;
-    private const uint WM_RBUTTONUP = 0x0205;
+    private const uint WM_MOUSEWHEEL = 0x020A;
+    private const uint WM_MOUSEHWHEEL = 0x020E;
     private const uint WM_CAPTURECHANGED = 0x0215;
     private const uint WM_MOUSELEAVE = 0x02A3;
     private const uint WM_DPICHANGED = 0x02E0;
@@ -70,7 +70,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
     private const uint TIMER_ALL_ACCESS = 0x001F0003;
     private const uint ULW_ALPHA = 0x00000002;
-    private const uint LWA_ALPHA = 0x00000002;
     private const byte AC_SRC_OVER = 0x00;
     private const byte AC_SRC_ALPHA = 0x01;
     private const uint TME_LEAVE = 0x00000002;
@@ -78,11 +77,19 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private const int VK_LBUTTON = 0x01;
     private const int VK_RBUTTON = 0x02;
     private const int VK_MBUTTON = 0x04;
+    private const int VK_XBUTTON1 = 0x05;
+    private const int VK_XBUTTON2 = 0x06;
     private const int VK_SHIFT = 0x10;
     private const int VK_CONTROL = 0x11;
     private const int VK_MENU = 0x12;
     private const int VK_LWIN = 0x5B;
     private const int VK_RWIN = 0x5C;
+    private const int VK_LSHIFT = 0xA0;
+    private const int VK_RSHIFT = 0xA1;
+    private const int VK_LCONTROL = 0xA2;
+    private const int VK_RCONTROL = 0xA3;
+    private const int VK_LMENU = 0xA4;
+    private const int VK_RMENU = 0xA5;
     private const int SM_SWAPBUTTON = 23;
 
     private const int IDC_ARROW = 32512;
@@ -137,9 +144,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private bool _trackingInputMouseLeave;
     private TransportButtonKind _hoveredButton;
     private TransportButtonKind _pressedButton;
-    private bool _rightButtonPressedOnPill;
 
-    // Unlocked Floating Pill drag state (MA_NOACTIVATE — never steals foreground focus!)
+    // Unified Ctrl-summoned Floating Pill 240Hz drag state (MA_NOACTIVATE — never steals foreground focus!)
     private bool _dragCandidateDown;
     private bool _isDraggingFloatingPill;
     private int _dragStartScreenX;
@@ -169,6 +175,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
     private bool _wasMiniPlayerExpanded;
     private double _latchedExpandedDesiredWidthPx;
+    private double _latchedExpandedScaleFactor = 1.0;
     private IslandLayoutMetrics? _cachedPassiveLayout;
     private PassiveLayoutCacheKey _cachedPassiveKey;
     private IslandLayoutMetrics? _cachedExpandedLayout;
@@ -228,6 +235,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         ? _lastRenderedLogicalIslandScreenBounds
         : _lastLogicalIslandScreenBounds;
     public long LastRenderedSceneRevision => Volatile.Read(ref _lastRenderedSceneRevision);
+    public int CurrentLineSurfacePaddingPx => _renderer.CurrentLineSurfacePaddingPx;
 
     public void Start()
     {
@@ -356,15 +364,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         });
     }
 
-    internal void SimulateFloatingRightClickOnSta(HotModifiers modifiers)
-    {
-        InvokeOnStaSynchronously(() =>
-        {
-            _ = StepAndPresentFrame();
-            HandleFloatingRightClickCore(modifiers);
-        });
-    }
-
     private void SignalStaWake()
     {
         IntPtr hwnd = _hwndVisual;
@@ -437,11 +436,10 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 throw new InvalidOperationException($"CreateWindowExW(HWND_Visual) failed: {Marshal.GetLastWin32Error()}");
             }
 
-            SetLayeredWindowAttributes(_hwndVisual, 0, 255, LWA_ALPHA);
             SetWindowLongPtrW(_hwndVisual, GWLP_USERDATA, selfPtr);
             ApplyNonRudeDwmAttributes(_hwndVisual, enableHostBackdrop: true);
 
-            // 2. Create owned zero-activate HWND_Input (hidden unless expanded transport or unlocked floating pill)
+            // 2. Create owned zero-activate HWND_Input (hidden unless MiniPlayerExpanded is summoned via Ctrl)
             uint inputExStyle =
                 WS_EX_TOOLWINDOW |
                 WS_EX_NOACTIVATE |
@@ -701,12 +699,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         bool autoCompactPaused = false;
         int nextPauseBoundaryMs = 0;
 
-        bool isFloatingUnlocked = app.DockMode == IslandDockMode.Floating && !app.FloatingLocked;
-
         if (scene.Media.Clock.State == PlayState.Paused
             && !scene.MiniPlayerExpanded
             && !scene.InteractiveLocked
-            && !isFloatingUnlocked)
+            && !_wasMiniPlayerExpanded
+            && !_dragCandidateDown
+            && !_isDraggingFloatingPill)
         {
             double pausedMs = Math.Max(0.0, (nowQpc - scene.Media.Clock.AtQpc) * 1000.0 / Stopwatch.Frequency);
             BehaviorSettings beh = scene.Settings.Behavior;
@@ -742,12 +740,11 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             }
         }
 
-        // Keep unlocked floating pill visible even when paused/idle so user can position it right after toggling Floating mode!
-        bool suppressed = IsSceneSuppressed(scene, allowIdleWhenFloatingUnlocked: isFloatingUnlocked) || autoHidePaused;
+        bool suppressed = IsSceneSuppressed(scene) || autoHidePaused;
         if (suppressed)
         {
             CancelActiveDragIfAny();
-            var supObs = SampleCursorAndModifiers(nowMs);
+            var supObs = SampleCursorAndModifiers(nowMs, scene.Settings.Behavior.MiniPlayerModifier);
             _lastCursorObs = supObs;
             _lastDecision = _hoverMachine.Step(
                 in supObs,
@@ -760,10 +757,11 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 sceneSuppressed: true,
                 forceExpandedByScene: false,
                 dockMode: app.DockMode,
-                isFloatingUnlocked: isFloatingUnlocked);
+                pointerCaptureActive: false);
             _hasLastDecision = true;
             _wasMiniPlayerExpanded = false;
             _latchedExpandedDesiredWidthPx = 0.0;
+            _latchedExpandedScaleFactor = 1.0;
             _forceImmediateCursorPoll = true;
 
             _renderer.HideAndResetMotion();
@@ -787,10 +785,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             + scene.TrackOffsetMs;
 
         var lineSel = KaraokeLayoutEngine.ResolveActiveLine(scene, playbackMs, nowQpc);
-        if (string.IsNullOrWhiteSpace(lineSel.PrimaryText) && isFloatingUnlocked)
-        {
-            lineSel = lineSel with { PrimaryText = "Sill  ·  自由拖动定位（右键锁定）" };
-        }
 
         MeasuredLyricLine measured = _renderer.MeasureAndEnsureLineSurfaces(
             scene,
@@ -843,8 +837,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             compactMode: effectiveCompactMode,
             driftOffsetPx: _currentTrackDriftPx);
 
+        double expandedDpiRatio = Math.Max(0.25, monitor.ScaleFactor) / Math.Max(0.25, _latchedExpandedScaleFactor);
         double candidateExpandedWidthPx = _wasMiniPlayerExpanded
-            ? _latchedExpandedDesiredWidthPx
+            ? _latchedExpandedDesiredWidthPx * expandedDpiRatio
             : passiveDesiredWidthPx;
 
         IslandLayoutMetrics expandedLayout = GetOrComputeLayout(
@@ -859,12 +854,15 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             driftOffsetPx: _currentTrackDriftPx);
 
         bool forceExpanded = scene.MiniPlayerExpanded || scene.InteractiveLocked;
+        bool pointerCaptureActive = _dragCandidateDown
+            || _isDraggingFloatingPill
+            || _pressedButton != TransportButtonKind.None;
 
         HoverMachineDecision decision;
-        if (_forceImmediateCursorPoll || _isDraggingFloatingPill || !_hasLastDecision || nowQpc >= _nextCursorPollQpc)
+        if (_forceImmediateCursorPoll || pointerCaptureActive || !_hasLastDecision || nowQpc >= _nextCursorPollQpc)
         {
             _forceImmediateCursorPoll = false;
-            _lastCursorObs = SampleCursorAndModifiers(nowMs);
+            _lastCursorObs = SampleCursorAndModifiers(nowMs, scene.Settings.Behavior.MiniPlayerModifier);
 
             RectPx livePillRect = passiveLayout.IslandScreenPx;
             RectPx? pendingWiderRect = null;
@@ -906,7 +904,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 pendingWiderPillScreenPx: pendingWiderRect,
                 dockMode: app.DockMode,
                 horizontalAnchor: passiveLayout.HorizontalAnchor,
-                isFloatingUnlocked: isFloatingUnlocked);
+                pointerCaptureActive: pointerCaptureActive);
 
             _lastDecision = decision;
             _hasLastDecision = true;
@@ -928,12 +926,14 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     ? Math.Max(0.0, curVisW - (passiveLayout.IslandCanvasPx.Width - passiveLayout.LyricViewportCanvasPx.Width))
                     : passiveDesiredWidthPx;
                 _latchedExpandedDesiredWidthPx = presentedLyricWidthPx;
+                _latchedExpandedScaleFactor = Math.Max(0.25, monitor.ScaleFactor);
+                candidateExpandedWidthPx = _latchedExpandedDesiredWidthPx;
                 expandedLayout = GetOrComputeLayout(
                     ref _cachedExpandedKey,
                     ref _cachedExpandedLayout,
                     monitor,
                     app,
-                    _latchedExpandedDesiredWidthPx,
+                    candidateExpandedWidthPx,
                     isExpanded: true,
                     hasSecondLine: hasSecondLine,
                     compactMode: false,
@@ -944,6 +944,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         {
             _wasMiniPlayerExpanded = false;
             _latchedExpandedDesiredWidthPx = 0.0;
+            _latchedExpandedScaleFactor = 1.0;
         }
 
         IslandLayoutMetrics activeLayout = decision.IsMiniPlayerExpanded ? expandedLayout : passiveLayout;
@@ -995,15 +996,15 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             _visualWindowShown = true;
         }
 
-        // Unlocked Floating Pill keeps HWND_Input aligned with its live rendered silhouette immediately;
-        // Expanded Transport Bar shows HWND_Input once width & height have settled.
+        // Expanded Transport Bar / Ctrl-summoned Floating Pill shows HWND_Input once width & height have settled
+        // (and stays locked active throughout any active pointer capture / drag).
         bool boxSettledForInput = _renderer.IsExpandedBoxSettled(
             activeLayout.IslandCanvasPx.Width,
             activeLayout.IslandCanvasPx.Height,
-            tolerancePx: isFloatingUnlocked ? 2.5f : 0.25f);
+            tolerancePx: 1.0f);
 
-        bool logicalShouldCaptureInput = decision.ShouldShowInputWindow
-            && (isFloatingUnlocked || boxSettledForInput);
+        bool logicalShouldCaptureInput = pointerCaptureActive
+            || (decision.ShouldShowInputWindow && boxSettledForInput);
         _logicalInputCaptureActive = logicalShouldCaptureInput;
         Volatile.Write(ref _lastRenderedSceneRevision, scene.Revision);
 
@@ -1012,7 +1013,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             renderedScreenRect,
             renderedTopR,
             renderedBottomR,
-            isAnimatingDimensions: isFloatingUnlocked && !freezeDragDimensions && _renderer.IsMotionSettling);
+            isAnimatingDimensions: !freezeDragDimensions && _renderer.IsMotionSettling);
 
         bool wantsSpectrum = !decision.IsHoverHidden
             && app.ShowSpectrum
@@ -1087,7 +1088,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         }
 
         AppearanceSettings app = scene.Settings.Appearance;
-        if (app.DockMode != IslandDockMode.Floating || (app.FloatingLocked && !_isDraggingFloatingPill))
+        if (app.DockMode != IslandDockMode.Floating)
         {
             _floatingAnchorOverride = null;
             return scene;
@@ -1184,7 +1185,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         {
             bool savedAnchorChanged =
                 app.DockMode != IslandDockMode.Floating
-                || app.FloatingLocked
                 || !string.Equals(app.FloatingMonitorId, ov.BaseMonitorId, StringComparison.Ordinal)
                 || !NullableDoubleClose(app.FloatingNormalizedX, ov.BaseNormalizedX)
                 || !NullableDoubleClose(app.FloatingNormalizedY, ov.BaseNormalizedY);
@@ -1195,8 +1195,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             }
         }
 
-        // Cancel any in-flight drag if user switched away from unlocked Floating mode
-        if ((app.DockMode != IslandDockMode.Floating || app.FloatingLocked) && (_dragCandidateDown || _isDraggingFloatingPill))
+        // Cancel any in-flight drag if user switched away from Floating mode
+        if (app.DockMode != IslandDockMode.Floating && (_dragCandidateDown || _isDraggingFloatingPill))
         {
             CancelActiveDragIfAny();
         }
@@ -1206,21 +1206,31 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         string? trackKey = next.Media.Track?.Key.Value;
         bool trackChanged = !string.Equals(trackKey, _lastTrackKey, StringComparison.Ordinal);
         bool lyricsChanged = !ReferenceEquals(next.Lyrics, _lastLyricDocRef);
+        bool dockModeChanged = prev?.Settings.Appearance.DockMode != app.DockMode;
         bool dpiOrMaxWidthChanged = Math.Abs(mon.ScaleFactor - _lastMonitorScale) > 1e-4
             || app.MaxIslandWidthDip != _lastMaxIslandWidthDip
-            || prev?.Settings.Appearance.DockMode != app.DockMode;
+            || dockModeChanged;
 
-        if (trackChanged)
+        if (trackChanged || dockModeChanged)
         {
             _lastTrackKey = trackKey;
-            _trackSequenceCounter++;
+            if (trackChanged)
+            {
+                _trackSequenceCounter++;
+                _lastLyricDocRef = null;
+                if (!_dragCandidateDown && !_isDraggingFloatingPill)
+                {
+                    _wasMiniPlayerExpanded = false;
+                    _latchedExpandedDesiredWidthPx = 0.0;
+                    _latchedExpandedScaleFactor = 1.0;
+                }
+            }
+
             _currentTrackDriftPx = IslandGeometryMath.ComputeTrackDriftPx(
                 trackKey,
                 _trackSequenceCounter,
-                next.Settings.Behavior.WoledPixelDrift);
-            _lastLyricDocRef = null;
-            _wasMiniPlayerExpanded = false;
-            _latchedExpandedDesiredWidthPx = 0.0;
+                next.Settings.Behavior.WoledPixelDrift,
+                app.DockMode);
         }
 
         if (trackChanged || lyricsChanged || dpiOrMaxWidthChanged)
@@ -1282,7 +1292,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 _trackingInputMouseLeave = false;
                 _hoveredButton = TransportButtonKind.None;
                 _pressedButton = TransportButtonKind.None;
-                _rightButtonPressedOnPill = false;
             }
             return;
         }
@@ -1435,19 +1444,17 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         return true;
     }
 
-    private bool IsEffectiveFloatingUnlocked()
-    {
-        if (_activeScene is null) return false;
-        AppearanceSettings app = _activeScene.Settings.Appearance;
-        return app.DockMode == IslandDockMode.Floating && !app.FloatingLocked;
-    }
+    private bool IsFloatingDockActive() =>
+        _activeScene is { Settings.Appearance.DockMode: IslandDockMode.Floating };
 
     private bool BeginFloatingDragCore(int cursorScreenX, int cursorScreenY, bool captureHwnd)
     {
-        if (!IsEffectiveFloatingUnlocked() || _activeScene is null)
+        if (!IsFloatingDockActive() || _activeScene is null)
         {
             return false;
         }
+
+        _hoverMachine.NotifyExpandedInteraction();
 
         double nowMs = GetNowMsQpc(Stopwatch.GetTimestamp());
         OverlayScene effScene = ApplyEffectiveFloatingOverride(_activeScene, nowMs);
@@ -1578,6 +1585,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         {
             double nowMs = GetNowMsQpc(Stopwatch.GetTimestamp());
             _floatingAnchorOverride = committed with { ReleasedAtMs = nowMs };
+            _hoverMachine.NotifyDragCommitted(nowMs);
             _onCommand(new AppCommand(
                 AppCommandKind.UpdateFloatingPosition,
                 NormalizedX: committed.NormalizedX,
@@ -1591,7 +1599,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         bool hadDrag = _dragCandidateDown || _isDraggingFloatingPill;
         _dragCandidateDown = false;
         _isDraggingFloatingPill = false;
-        _rightButtonPressedOnPill = false;
 
         // Clear any uncommitted mid-drag override so a cancelled drag never strands the pill at a half-dragged position!
         if (_floatingAnchorOverride is { ReleasedAtMs: null })
@@ -1602,28 +1609,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         if (hadDrag)
         {
             ReleaseCapture();
-        }
-    }
-
-    private void HandleFloatingRightClickCore(HotModifiers modifiers)
-    {
-        if (!IsEffectiveFloatingUnlocked())
-        {
-            return;
-        }
-
-        if ((modifiers & HotModifiers.Control) == HotModifiers.Control)
-        {
-            _onCommand(new AppCommand(AppCommandKind.OpenSettings));
-        }
-        else if ((modifiers & HotModifiers.Shift) == HotModifiers.Shift)
-        {
-            _floatingAnchorOverride = null;
-            _onCommand(new AppCommand(AppCommandKind.ResetFloatingPosition));
-        }
-        else
-        {
-            _onCommand(new AppCommand(AppCommandKind.ToggleFloatingLock));
         }
     }
 
@@ -1655,16 +1640,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         }
     }
 
-    private static bool IsSceneSuppressed(OverlayScene scene, bool allowIdleWhenFloatingUnlocked = false)
+    private static bool IsSceneSuppressed(OverlayScene scene)
     {
-        SuppressionFlags effectiveFlags = allowIdleWhenFloatingUnlocked
-            ? (scene.Suppression & ~(SuppressionFlags.NoActiveTrack | SuppressionFlags.PausedTimeout))
-            : scene.Suppression;
-
-        if (effectiveFlags != SuppressionFlags.None) return true;
+        if (scene.Suppression != SuppressionFlags.None) return true;
         if (!scene.Environment.IsDisplayOn || scene.Environment.IsSessionLocked) return true;
         if (scene.Settings.Behavior.HideInFullscreen && scene.Environment.IsTargetFullscreen) return true;
-        if (scene.Media.Track is null && !scene.MiniPlayerExpanded && !scene.InteractiveLocked && !allowIdleWhenFloatingUnlocked) return true;
+        if (scene.Media.Track is null && !scene.MiniPlayerExpanded && !scene.InteractiveLocked) return true;
         return false;
     }
 
@@ -1695,16 +1676,50 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         return mods;
     }
 
-    private static CursorObservation SampleCursorAndModifiers(double nowMs)
+    private static bool SampleForeignNonModifierKeyDown()
+    {
+        for (int vk = 0x08; vk <= 0xFE; vk++)
+        {
+            if (vk is VK_SHIFT or VK_CONTROL or VK_MENU
+                or 0x14 /* VK_CAPITAL */
+                or (>= 0x15 and <= 0x1F) /* IME Kana/Hangul/Junja/Final/Kanji/Convert/NonConvert/Accept/ModeChange */
+                or VK_LWIN or VK_RWIN
+                or 0x90 /* VK_NUMLOCK */ or 0x91 /* VK_SCROLL */
+                or VK_LSHIFT or VK_RSHIFT
+                or VK_LCONTROL or VK_RCONTROL
+                or VK_LMENU or VK_RMENU
+                or 0xE5 /* VK_PROCESSKEY */
+                or (>= 0xF0 and <= 0xF5) /* OEM/JIS lock & toggle keys */)
+            {
+                continue;
+            }
+
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static CursorObservation SampleCursorAndModifiers(double nowMs, HotModifiers summonModifier)
     {
         GetCursorPos(out POINT pt);
 
         bool mouseDown =
             (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
             (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
-            (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+            (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0;
 
-        return new CursorObservation(nowMs, pt.X, pt.Y, mouseDown, SampleHeldModifiers());
+        HotModifiers heldMods = SampleHeldModifiers();
+        bool foreignKeyDown = summonModifier != HotModifiers.None
+            && (heldMods & summonModifier) == summonModifier
+            && SampleForeignNonModifierKeyDown();
+
+        return new CursorObservation(nowMs, pt.X, pt.Y, mouseDown, heldMods, foreignKeyDown);
     }
 
     private static void ApplyNonRudeDwmAttributes(IntPtr hwnd, bool enableHostBackdrop)
@@ -1750,7 +1765,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         switch (msg)
         {
             case WM_MOUSEACTIVATE:
-                // CRITICAL: Clicking transport controls or dragging unlocked floating pill NEVER steals focus!
+                // CRITICAL: Clicking transport controls or dragging summoned floating pill NEVER steals focus!
                 return (IntPtr)MA_NOACTIVATE;
 
             case WM_NCHITTEST:
@@ -1762,7 +1777,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 {
                     SetCursor(_hCursorHand);
                 }
-                else if (IsEffectiveFloatingUnlocked())
+                else if (IsFloatingDockActive())
                 {
                     SetCursor(_hCursorSizeAll);
                 }
@@ -1810,7 +1825,52 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     _hoveredButton = hit;
                     SetCursor(hit != TransportButtonKind.None
                         ? _hCursorHand
-                        : (IsEffectiveFloatingUnlocked() ? _hCursorSizeAll : _hCursorArrow));
+                        : (IsFloatingDockActive() ? _hCursorSizeAll : _hCursorArrow));
+                    SignalStaWake();
+                }
+                return IntPtr.Zero;
+            }
+
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
+            {
+                if (!_dragCandidateDown && !_isDraggingFloatingPill)
+                {
+                    if (_inputWindowShown && _hwndInput != IntPtr.Zero)
+                    {
+                        ShowWindow(_hwndInput, SW_HIDE);
+                        _inputWindowShown = false;
+                        _trackingInputMouseLeave = false;
+                    }
+                    _logicalInputCaptureActive = false;
+                    _hoveredButton = TransportButtonKind.None;
+                    _pressedButton = TransportButtonKind.None;
+
+                    double nowMs = GetNowMsQpc(Stopwatch.GetTimestamp());
+                    GetCursorPos(out POINT curPt);
+                    bool shouldEvade = (_activeScene?.Settings.Behavior.HoverHide ?? true)
+                        && _hasLastDecision
+                        && _lastDecision.KeepOutBoxScreenPx.Contains(curPt.X, curPt.Y);
+                    _hoverMachine.NotifyWheelCollapsed(nowMs, shouldEvade);
+                    _wasMiniPlayerExpanded = false;
+                    _latchedExpandedDesiredWidthPx = 0.0;
+                    _latchedExpandedScaleFactor = 1.0;
+
+                    if (!_offscreenHeadlessMode)
+                    {
+                        int wheelX = (short)(lParam.ToInt64() & 0xFFFF);
+                        int wheelY = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+                        var targetPt = (wheelX != 0 || wheelY != 0)
+                            ? new POINT { X = wheelX, Y = wheelY }
+                            : curPt;
+                        IntPtr targetHwnd = WindowFromPoint(targetPt);
+                        if (targetHwnd != IntPtr.Zero && targetHwnd != _hwndInput && targetHwnd != _hwndVisual)
+                        {
+                            PostMessageW(targetHwnd, msg, wParam, lParam);
+                        }
+                    }
+
+                    _forceImmediateCursorPoll = true;
                     SignalStaWake();
                 }
                 return IntPtr.Zero;
@@ -1826,22 +1886,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
                 _hoveredButton = TransportButtonKind.None;
                 _pressedButton = TransportButtonKind.None;
-                _rightButtonPressedOnPill = false;
 
-                bool floatingUnlocked = IsEffectiveFloatingUnlocked();
-                if (floatingUnlocked)
-                {
-                    // Keep HWND_Input covering unlocked floating pill silhouette so next drag is 0ms ready;
-                    // only collapse Ctrl+Hover transport header if it was temporarily summoned.
-                    if (_activeScene is { InteractiveLocked: false, MiniPlayerExpanded: false } && _wasMiniPlayerExpanded)
-                    {
-                        double nowMs = GetNowMsQpc(Stopwatch.GetTimestamp());
-                        _hoverMachine.NotifyPointerLeftInputWindow(nowMs, shouldEvadeIntoKeepOut: false);
-                        _wasMiniPlayerExpanded = false;
-                        _latchedExpandedDesiredWidthPx = 0.0;
-                    }
-                }
-                else if (_activeScene is { InteractiveLocked: false, MiniPlayerExpanded: false } unlockedScene)
+                if (_activeScene is { InteractiveLocked: false, MiniPlayerExpanded: false } unlockedScene)
                 {
                     if (_inputWindowShown && _hwndInput != IntPtr.Zero)
                     {
@@ -1857,6 +1903,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     _hoverMachine.NotifyPointerLeftInputWindow(nowMs, shouldEvade);
                     _wasMiniPlayerExpanded = false;
                     _latchedExpandedDesiredWidthPx = 0.0;
+                    _latchedExpandedScaleFactor = 1.0;
                 }
 
                 _forceImmediateCursorPoll = true;
@@ -1871,11 +1918,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 {
                     _hoveredButton = hit;
                     _pressedButton = hit;
+                    _hoverMachine.NotifyExpandedInteraction();
                     SignalStaWake();
                     return IntPtr.Zero;
                 }
 
-                if (IsEffectiveFloatingUnlocked())
+                if (IsFloatingDockActive())
                 {
                     GetCursorPos(out POINT pt);
                     if (BeginFloatingDragCore(pt.X, pt.Y, captureHwnd: true))
@@ -1914,31 +1962,6 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                         _ => AppCommandKind.PlayPause
                     };
                     _onCommand(new AppCommand(cmdKind));
-                }
-                return IntPtr.Zero;
-            }
-
-            case WM_RBUTTONDOWN:
-            {
-                if (IsEffectiveFloatingUnlocked() && !_dragCandidateDown)
-                {
-                    _rightButtonPressedOnPill = true;
-                }
-                return IntPtr.Zero;
-            }
-
-            case WM_RBUTTONUP:
-            {
-                bool wasRightPressed = _rightButtonPressedOnPill;
-                _rightButtonPressedOnPill = false;
-                int rx = (short)(lParam.ToInt64() & 0xFFFF);
-                int ry = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
-                bool insideInputClient = rx >= 0 && ry >= 0 && rx < _currentInputBounds.Width && ry < _currentInputBounds.Height;
-                if (wasRightPressed && insideInputClient && IsEffectiveFloatingUnlocked() && !_dragCandidateDown)
-                {
-                    HandleFloatingRightClickCore(SampleHeldModifiers());
-                    _forceImmediateCursorPoll = true;
-                    SignalStaWake();
                 }
                 return IntPtr.Zero;
             }
@@ -1983,8 +2006,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
         OverlayScene effScene = ApplyEffectiveFloatingOverride(_activeScene, GetNowMsQpc(Stopwatch.GetTimestamp()));
         MonitorDescriptor mon = IslandGeometryMath.ResolveTargetMonitor(effScene.Environment, effScene.Settings.Appearance);
+        double latchedDpiRatio = Math.Max(0.25, mon.ScaleFactor) / Math.Max(0.25, _latchedExpandedScaleFactor);
         double latchedWidth = _latchedExpandedDesiredWidthPx > 0.0
-            ? _latchedExpandedDesiredWidthPx
+            ? _latchedExpandedDesiredWidthPx * latchedDpiRatio
             : Math.Max((_renderer.CurrentMeasuredLine?.EffectiveContentWidthPx ?? 120f) + 12.0, _hoverMachine.SongWideMaxWidthPx);
 
         IslandLayoutMetrics expanded = IslandGeometryMath.ComputeLayout(
@@ -2251,9 +2275,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

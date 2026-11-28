@@ -10,6 +10,7 @@ using Sill.Overlay.Geometry;
 using Sill.Overlay.Rendering;
 using Vortice.Direct2D1;
 using Vortice.WIC;
+using Windows.UI.Composition;
 using Xunit;
 
 namespace Sill.Overlay.Tests;
@@ -17,17 +18,35 @@ namespace Sill.Overlay.Tests;
 public sealed class HeadlessCompositionSmokeTests
 {
     private const int GWL_EXSTYLE = -20;
+    private const uint WS_EX_TOPMOST = 0x00000008;
     private const uint WS_EX_TRANSPARENT = 0x00000020;
     private const uint WS_EX_TOOLWINDOW = 0x00000080;
     private const uint WS_EX_NOACTIVATE = 0x08000000;
     private const uint WS_EX_LAYERED = 0x00080000;
     private const uint WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DispatcherQueueOptions
+    {
+        public int dwSize;
+        public int threadType;
+        public int apartmentType;
+    }
+
+    [DllImport("CoreMessaging.dll")]
+    private static extern int CreateDispatcherQueueController(
+        DispatcherQueueOptions options,
+        out IntPtr dispatcherQueueController);
+
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowLongW(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -46,7 +65,7 @@ public sealed class HeadlessCompositionSmokeTests
             TopRadiusPx: 18.75f,
             BottomRadiusPx: 0f,
             HasOpenBottomRim: true,
-            GroundingShadeHeightPx: 12.5f,
+            GroundingShadeHeightPx: 10.0f,
             BezelReflectionWidthPx: 0,
             BezelReflectionY: 219.5f);
 
@@ -72,7 +91,7 @@ public sealed class HeadlessCompositionSmokeTests
             TopRadiusPx: 0f,
             BottomRadiusPx: 18.75f,
             HasOpenBottomRim: false,
-            GroundingShadeHeightPx: 12.5f,
+            GroundingShadeHeightPx: 10.0f,
             BezelReflectionWidthPx: 0,
             BezelReflectionY: 0.5f,
             HasOpenTopRim: true,
@@ -82,13 +101,13 @@ public sealed class HeadlessCompositionSmokeTests
         using ID2D1PathGeometry topRim = Direct2DGeometryBuilder.CreateHairlineStrokeGeometry(d2dFactory, in flushTopBox);
 
         Assert.True(topFill.FillContainsPoint(new Vector2(260f, 20f)));
-        Assert.True(topFill.FillContainsPoint(new Vector2(101f, 0.5f))); // Sharp 90-degree top corner!
-        Assert.False(topFill.FillContainsPoint(new Vector2(101f, 39f))); // Outside rounded bottom-left corner!
+        Assert.True(topFill.FillContainsPoint(new Vector2(101f, 0.5f)));
+        Assert.False(topFill.FillContainsPoint(new Vector2(101f, 39f)));
 
-        Assert.True(topRim.StrokeContainsPoint(new Vector2(260f, 39.5f), 1.0f));  // Bottom curve stroked
-        Assert.True(topRim.StrokeContainsPoint(new Vector2(100.5f, 15f), 1.0f));  // Left vertical stroked
-        Assert.True(topRim.StrokeContainsPoint(new Vector2(419.5f, 15f), 1.0f));  // Right vertical stroked
-        Assert.False(topRim.StrokeContainsPoint(new Vector2(260f, 0f), 1.0f));    // Zero top border!
+        Assert.True(topRim.StrokeContainsPoint(new Vector2(260f, 39.5f), 1.0f));
+        Assert.True(topRim.StrokeContainsPoint(new Vector2(100.5f, 15f), 1.0f));
+        Assert.True(topRim.StrokeContainsPoint(new Vector2(419.5f, 15f), 1.0f));
+        Assert.False(topRim.StrokeContainsPoint(new Vector2(260f, 0f), 1.0f));
         Assert.False(topRim.StrokeContainsPoint(new Vector2(260f, 0.5f), 1.0f));
 
         // 3. MicroGapPill / Floating Pill has full closed 4-edge capsule perimeter
@@ -110,7 +129,80 @@ public sealed class HeadlessCompositionSmokeTests
     }
 
     [Fact]
-    public void HeadlessOverlayController_RendersTriModeDocking_FloatingDragLock_GlassClarity_AndInstantCoverSync()
+    public void SingleBlurLiquidGlassBrush_UsesRec709ColorMatrixChromaBoost_SupportsDynamicTintUpdate_AndHandlesFallbacks()
+    {
+        Exception? staFault = null;
+        var sta = new Thread(() =>
+        {
+            IntPtr dq = IntPtr.Zero;
+            try
+            {
+                var opts = new DispatcherQueueOptions
+                {
+                    dwSize = Marshal.SizeOf<DispatcherQueueOptions>(),
+                    threadType = 2,
+                    apartmentType = 2
+                };
+                Marshal.ThrowExceptionForHR(CreateDispatcherQueueController(opts, out dq));
+                using var compositor = new Compositor();
+
+                // 1. Live See-Through Dark Glass (35% alpha 0x59141418): single-blur HostBackdrop + ColorMatrix 1.32x + dynamic Tint.Color
+                using var darkGlass = CompositionEffectsInterop.CreateLiquidGlassBrush(
+                    compositor,
+                    tintArgb: 0x59141418u,
+                    transparencyAllowed: true,
+                    glassBlurEnabled: true,
+                    saturation: 1.32f);
+                Assert.True(darkGlass.HasLiveHostBackdrop, darkGlass.DiagnosticError ?? "Expected HasLiveHostBackdrop");
+                Assert.True(darkGlass.HasChromaBoostStage, darkGlass.DiagnosticError ?? "Expected ColorMatrix chroma boost stage");
+                Assert.Null(darkGlass.DiagnosticError);
+                Assert.True(darkGlass.SupportsDynamicTintUpdate);
+                Assert.True(darkGlass.TryUpdateTint(0x80F6F8FCu, transparencyAllowed: true, glassBlurEnabled: true, saturation: 1.32f));
+                Assert.False(darkGlass.TryUpdateTint(0xFFEDEFF3u, transparencyAllowed: true, glassBlurEnabled: true, saturation: 1.32f)); // >= 250 switches to solid ColorBrush
+
+                // 2. Solid >= 98% mode: zero-blur ColorBrush
+                using var solidLight = CompositionEffectsInterop.CreateLiquidGlassBrush(
+                    compositor,
+                    tintArgb: 0xFFEDEFF3u,
+                    transparencyAllowed: true,
+                    glassBlurEnabled: true);
+                Assert.False(solidLight.HasLiveHostBackdrop);
+                Assert.False(solidLight.HasChromaBoostStage);
+
+                // 3. Unblurred mode (!glassBlurEnabled): zero-blur ColorBrush
+                using var unblurred = CompositionEffectsInterop.CreateLiquidGlassBrush(
+                    compositor,
+                    tintArgb: 0x40141418u,
+                    transparencyAllowed: true,
+                    glassBlurEnabled: false);
+                Assert.False(unblurred.HasLiveHostBackdrop);
+
+                // 4. OS Transparency disabled (!transparencyAllowed): opaque-ish fallback ColorBrush
+                using var noTransparency = CompositionEffectsInterop.CreateLiquidGlassBrush(
+                    compositor,
+                    tintArgb: 0x59141418u,
+                    transparencyAllowed: false,
+                    glassBlurEnabled: true);
+                Assert.False(noTransparency.HasLiveHostBackdrop);
+            }
+            catch (Exception ex)
+            {
+                staFault = ex;
+            }
+            finally
+            {
+                if (dq != IntPtr.Zero) Marshal.Release(dq);
+            }
+        });
+        sta.IsBackground = true;
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        Assert.True(sta.Join(TimeSpan.FromSeconds(10)));
+        Assert.Null(staFault);
+    }
+
+    [Fact]
+    public void HeadlessOverlayController_RendersSeeThroughDualTheme_UnifiedFloatingSkipDrag_WheelForward_AndCoverSync()
     {
         IntPtr foregroundBefore = GetForegroundWindow();
 
@@ -135,10 +227,11 @@ public sealed class HeadlessCompositionSmokeTests
         Assert.NotEqual(IntPtr.Zero, controller.VisualHwnd);
         Assert.NotEqual(IntPtr.Zero, controller.InputHwnd);
 
-        // Verify 0.0ms click-through + never-activate extended styles & WndProc responses on BOTH HWNDs
+        // Verify 0.0ms click-through + never-activate extended styles WITHOUT legacy SetLayeredWindowAttributes!
         uint exStyleVis = GetWindowLongW(controller.VisualHwnd, GWL_EXSTYLE);
-        uint requiredVisMask = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
+        uint requiredVisMask = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP;
         Assert.Equal(requiredVisMask, exStyleVis & requiredVisMask);
+        Assert.False(GetLayeredWindowAttributes(controller.VisualHwnd, out _, out _, out _)); // Proves SetLayeredWindowAttributes was NEVER called!
         Assert.Equal((IntPtr)3 /* MA_NOACTIVATE */, SendMessageW(controller.VisualHwnd, 0x0021 /* WM_MOUSEACTIVATE */, IntPtr.Zero, IntPtr.Zero));
         Assert.Equal((IntPtr)(-1) /* HTTRANSPARENT */, SendMessageW(controller.VisualHwnd, 0x0084 /* WM_NCHITTEST */, IntPtr.Zero, IntPtr.Zero));
 
@@ -189,7 +282,8 @@ public sealed class HeadlessCompositionSmokeTests
                     {
                         new LyricSyllable(0, 6, 10_000, 12_500),
                         new LyricSyllable(7, 8, 12_500, 16_000)
-                    }),
+                    },
+                    Translation: "The little yellow flowers of the story"),
                 new LyricLine(
                     "故事的小黄花 从出生那年就飘着",
                     30_000,
@@ -201,20 +295,31 @@ public sealed class HeadlessCompositionSmokeTests
                         new LyricSyllable(2, 1, 31_000, 31_500),
                         new LyricSyllable(3, 3, 31_500, 33_000),
                         new LyricSyllable(7, 8, 33_000, 36_000)
-                    })
+                    },
+                    Translation: "Drifting ever since the year we were born")
             });
 
         var monPrimary = new MonitorDescriptor("PRIMARY", "Primary", new RectPx(0, 0, 2560, 1440), new RectPx(0, 0, 2560, 1440), 120, true);
         var monRight = new MonitorDescriptor("MON_RIGHT", "Right 4K", new RectPx(2560, 0, 5120, 1440), new RectPx(2560, 0, 5120, 1440), 144, false);
-        var dualMonEnv = new EnvironmentSnapshot(1, new[] { monPrimary, monRight }, monPrimary, null, false, true, false, true);
+        var darkEnv = new EnvironmentSnapshot(1, new[] { monPrimary, monRight }, monPrimary, null, false, true, false, true, AppsUseLightTheme: false, SystemUsesLightTheme: false);
+        var lightEnv = darkEnv with { Revision = 2, AppsUseLightTheme = true, SystemUsesLightTheme = true };
 
         var settingsDefault = AppSettings.CreateDefault();
         var baseScene = new OverlayScene(
             Revision: 1,
             Media: media,
-            Environment: dualMonEnv,
+            Environment: darkEnv,
             Lyrics: lyrics,
-            Settings: settingsDefault,
+            Settings: settingsDefault with
+            {
+                Appearance = settingsDefault.Appearance with
+                {
+                    GlassTintArgb = AppearanceSettings.DefaultGlassTintArgb,
+                    TwoLines = true,
+                    Secondary = SecondLineMode.Translation,
+                    HideTranslation = false
+                }
+            },
             TrackOffsetMs: 0,
             Suppression: SuppressionFlags.None,
             InteractiveLocked: false,
@@ -228,43 +333,63 @@ public sealed class HeadlessCompositionSmokeTests
         Assert.True(visibleSignal.Wait(TimeSpan.FromSeconds(5)), "Headless overlay did not become active in time.");
         Assert.NotNull(latestActivity);
         Assert.True(latestActivity!.HasLiveHostBackdrop, controller.LastBackdropDiagnostic ?? "HasLiveHostBackdrop was false");
+        Assert.Null(controller.LastBackdropDiagnostic);
+        Assert.InRange(controller.CurrentLineSurfacePaddingPx, 8, 22);
 
-        // 1. Instant Mid-Song Cover Art & Cover-Accent Spectrum Repaint on the SAME TrackKey!
+        // 1. Instant Mid-Song Cover Art & Dual-Theme Spectrum Repaint (Dark vibrant vs Light luma <= 110!)
         byte[] coralBmp = CreateSolidBmp2x2(b: 40, g: 90, r: 245);
         byte[] cyanBmp = CreateSolidBmp2x2(b: 245, g: 210, r: 45);
         var mediaCoral = media with { Generation = 2, Cover = new ArtworkPayload("hash-coral-1", "image/bmp", coralBmp) };
         var mediaCyan = media with { Generation = 3, Cover = new ArtworkPayload("hash-cyan-2", "image/bmp", cyanBmp) };
 
-        controller.ApplyScene(baseScene with { Revision = 2, Media = mediaCoral });
+        controller.ApplyScene(baseScene with { Revision = 2, Media = mediaCoral, Environment = darkEnv });
         WaitUntil(() => controller.LastRenderedSceneRevision >= 2 && controller.LastRenderedCoverHash == "hash-coral-1", timeoutMs: 1500);
         Assert.Equal("hash-coral-1", controller.LastRenderedCoverHash);
-        uint coralSpectrumArgb = controller.ActiveSpectrumColorArgb;
-        Assert.NotEqual(0u, coralSpectrumArgb);
+        uint coralDarkSpectrumArgb = controller.ActiveSpectrumColorArgb;
+        Assert.NotEqual(0u, coralDarkSpectrumArgb);
 
-        controller.ApplyScene(baseScene with { Revision = 3, Media = mediaCyan });
+        controller.ApplyScene(baseScene with { Revision = 3, Media = mediaCyan, Environment = darkEnv });
         WaitUntil(() => controller.LastRenderedSceneRevision >= 3 && controller.LastRenderedCoverHash == "hash-cyan-2", timeoutMs: 1500);
         Assert.Equal("hash-cyan-2", controller.LastRenderedCoverHash);
-        uint cyanSpectrumArgb = controller.ActiveSpectrumColorArgb;
-        Assert.NotEqual(coralSpectrumArgb, cyanSpectrumArgb);
+        uint cyanDarkSpectrumArgb = controller.ActiveSpectrumColorArgb;
+        Assert.NotEqual(coralDarkSpectrumArgb, cyanDarkSpectrumArgb);
 
-        // 2. Top Dock Mode (FlushTopTab + Downward Expanded Transport + MicroGapPill)
+        // Live OS theme flip to Light Mode (ThemeMode.System + AppsUseLightTheme == true) -> Light glass + spectrum luma <= 110!
         controller.ApplyScene(baseScene with
         {
             Revision = 4,
             Media = mediaCyan,
-            Settings = settingsDefault with
-            {
-                Appearance = settingsDefault.Appearance with { DockMode = IslandDockMode.Top, Shape = GlassShape.FlushBottomTab }
-            },
+            Environment = lightEnv,
             MiniPlayerExpanded = true
         });
         WaitUntil(() => controller.LastRenderedSceneRevision >= 4, timeoutMs: 1500);
         Assert.Null(controller.LastBackdropDiagnostic);
+        uint cyanLightSpectrumArgb = controller.ActiveSpectrumColorArgb;
+        Assert.NotEqual(cyanDarkSpectrumArgb, cyanLightSpectrumArgb);
+        double lightSpecLuma = ComputeLuma(cyanLightSpectrumArgb);
+        Assert.True(lightSpecLuma <= 110.5, $"Expected Light glass spectrum luma <= 110, got {lightSpecLuma}");
 
-        // 3. Floating Pill Mode: Unlocked Multi-Monitor Drag -> UpdateFloatingPosition -> Right-Click Lock -> 0.0ms Click-Through!
-        var floatingUnlockedSettings = settingsDefault with
+        // 2. Top Dock Mode in Light & Dark themes (FlushTopTab + MicroGapPill)
+        controller.ApplyScene(baseScene with
         {
-            Appearance = settingsDefault.Appearance with
+            Revision = 5,
+            Media = mediaCyan,
+            Environment = lightEnv,
+            Settings = baseScene.Settings with
+            {
+                Appearance = baseScene.Settings.Appearance with { DockMode = IslandDockMode.Top, Shape = GlassShape.MicroGapPill, Theme = ThemeMode.Light }
+            },
+            MiniPlayerExpanded = true
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 5, timeoutMs: 1500);
+        Assert.Null(controller.LastBackdropDiagnostic);
+
+        // 3. Unified Floating Pill Mode:
+        //    - Passive Floating is ALWAYS 0.0ms click-through (IsInputCaptureActive == false) even with FloatingLocked = false!
+        //    - Summoned Floating (MiniPlayerExpanded = true) enables input capture + 240Hz multi-monitor drag!
+        var floatingSettings = baseScene.Settings with
+        {
+            Appearance = baseScene.Settings.Appearance with
             {
                 DockMode = IslandDockMode.Floating,
                 FloatingNormalizedX = 0.5,
@@ -274,12 +399,23 @@ public sealed class HeadlessCompositionSmokeTests
         };
         controller.ApplyScene(baseScene with
         {
-            Revision = 5,
+            Revision = 6,
             Media = mediaCyan,
-            Settings = floatingUnlockedSettings,
+            Settings = floatingSettings,
             MiniPlayerExpanded = false
         });
-        WaitUntil(() => controller.LastRenderedSceneRevision >= 5 && controller.IsInputCaptureActive, timeoutMs: 1500);
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 6 && !controller.IsInputCaptureActive, timeoutMs: 1500);
+        Assert.False(controller.IsInputCaptureActive); // Passive Floating is 0.0ms click-through!
+
+        // Summon MiniPlayerExpanded -> input capture activates once expanded height settles
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 7,
+            Media = mediaCyan,
+            Settings = floatingSettings,
+            MiniPlayerExpanded = true
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 7 && controller.IsInputCaptureActive, timeoutMs: 1500);
         Assert.True(controller.IsInputCaptureActive);
 
         RectPx startBounds = controller.CurrentIslandScreenBounds;
@@ -296,65 +432,55 @@ public sealed class HeadlessCompositionSmokeTests
             $"Expected right-edge anchor NormalizedX > {IslandGeometryMath.RightEdgeAnchorThreshold}, got {moveCmd.NormalizedX}");
         Assert.InRange(moveCmd.NormalizedY!.Value, 0.0, IslandGeometryMath.BottomEdgeAnchorThreshold);
 
-        // Right-click unlocked pill -> ToggleFloatingLock; Ctrl+RightClick -> OpenSettings; Shift+RightClick -> ResetFloatingPosition
-        controller.SimulateFloatingRightClick(HotModifiers.None);
-        Assert.True(emittedCommands.TryDequeue(out AppCommand? lockCmd));
-        Assert.Equal(AppCommandKind.ToggleFloatingLock, lockCmd!.Kind);
-
-        controller.SimulateFloatingRightClick(HotModifiers.Control);
-        Assert.True(emittedCommands.TryDequeue(out AppCommand? settingsCmd));
-        Assert.Equal(AppCommandKind.OpenSettings, settingsCmd!.Kind);
-
-        controller.SimulateFloatingRightClick(HotModifiers.Shift);
-        Assert.True(emittedCommands.TryDequeue(out AppCommand? resetCmd));
-        Assert.Equal(AppCommandKind.ResetFloatingPosition, resetCmd!.Kind);
-
-        // Apply Locked Floating scene -> HWND_Input immediately deactivates for 0.0ms WS_EX_TRANSPARENT pass-through!
-        var floatingLockedSettings = floatingUnlockedSettings with
+        // WM_MOUSEWHEEL on HWND_Input immediately collapses capture without eating Ctrl+Scroll!
+        var persistedMovedFloatingSettings = floatingSettings with
         {
-            Appearance = floatingUnlockedSettings.Appearance with
+            Appearance = floatingSettings.Appearance with
             {
                 FloatingMonitorId = moveCmd.MonitorId,
                 FloatingNormalizedX = moveCmd.NormalizedX,
-                FloatingNormalizedY = moveCmd.NormalizedY,
-                FloatingLocked = true
+                FloatingNormalizedY = moveCmd.NormalizedY
             }
         };
         controller.ApplyScene(baseScene with
         {
-            Revision = 6,
-            Media = mediaCyan,
-            Settings = floatingLockedSettings
-        });
-        WaitUntil(() => !controller.IsInputCaptureActive, timeoutMs: 1500);
-        Assert.False(controller.IsInputCaptureActive);
-
-        // 4. Liquid Glass Opacity & Clarity Control: 100% Solid Black (0xFF101014) & 0% Invisible Backdrop (!GlassBlurEnabled)
-        controller.ApplyScene(baseScene with
-        {
-            Revision = 7,
-            Media = mediaCyan,
-            Settings = floatingLockedSettings with
-            {
-                Appearance = floatingLockedSettings.Appearance with { GlassTintArgb = 0xFF101014, GlassBlurEnabled = true }
-            }
-        });
-        Thread.Sleep(25);
-
-        controller.ApplyScene(baseScene with
-        {
             Revision = 8,
             Media = mediaCyan,
-            Settings = floatingLockedSettings with
-            {
-                Appearance = floatingLockedSettings.Appearance with { GlassTintArgb = 0x0016161A, GlassBlurEnabled = false }
-            }
+            Settings = persistedMovedFloatingSettings,
+            MiniPlayerExpanded = false,
+            InteractiveLocked = false
         });
         WaitUntil(() => controller.LastRenderedSceneRevision >= 8, timeoutMs: 1500);
+        SendMessageW(controller.InputHwnd, 0x020A /* WM_MOUSEWHEEL */, (IntPtr)(120 << 16), IntPtr.Zero);
+        Assert.False(controller.IsInputCaptureActive);
+
+        // 4. Opacity & Clarity Presets: 100% Solid Light (0xFF16161A -> 0xFFEDEFF3) & 0% Invisible Backdrop (!GlassBlurEnabled)
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 9,
+            Media = mediaCyan,
+            Environment = lightEnv,
+            Settings = floatingSettings with
+            {
+                Appearance = floatingSettings.Appearance with { GlassTintArgb = 0xFF16161A, GlassBlurEnabled = true, Theme = ThemeMode.Light }
+            }
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 9, timeoutMs: 1500);
+
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 10,
+            Media = mediaCyan,
+            Settings = floatingSettings with
+            {
+                Appearance = floatingSettings.Appearance with { GlassTintArgb = 0x0016161A, GlassBlurEnabled = false }
+            }
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 10, timeoutMs: 1500);
         Assert.Null(controller.LastBackdropDiagnostic);
 
-        // 5. Regression Tests (#70):
-        //    (a) Mid-drag suppression/cancellation clears uncommitted ReleasedAtMs == null override without stranding pill;
+        // 5. Drag Regressions:
+        //    (a) Mid-drag suppression clears uncommitted override without stranding pill;
         //    (b) Mid-drag lyric-line transition from wide chorus to short 2-char line freezes pill width until release!
         while (emittedCommands.TryDequeue(out _)) { }
 
@@ -370,19 +496,18 @@ public sealed class HeadlessCompositionSmokeTests
 
         controller.ApplyScene(baseScene with
         {
-            Revision = 9,
+            Revision = 11,
             Media = mediaCyan with { Clock = clock with { PositionMs = 12_000, AtQpc = Stopwatch.GetTimestamp() } },
             Lyrics = wideAndShortLyrics,
-            Settings = floatingUnlockedSettings // Saved at (0.5, 0.85) on PRIMARY
+            Settings = floatingSettings
         });
-        WaitUntil(() => controller.LastRenderedSceneRevision >= 9, timeoutMs: 1500);
-        Thread.Sleep(120); // Let initial width settle cleanly
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 11, timeoutMs: 1500);
+        Thread.Sleep(120);
 
         RectPx initialSavedBounds = controller.CurrentIslandScreenBounds;
         int initCx = (initialSavedBounds.Left + initialSavedBounds.Right) / 2;
         int initCy = (initialSavedBounds.Top + initialSavedBounds.Bottom) / 2;
 
-        // (a) Begin drag and move to top-left (220, 180) WITHOUT releasing, then suppress via ManualHidden
         controller.BeginFloatingDragStep(initCx, initCy);
         controller.MoveFloatingDragStep(220, 180);
         RectPx midDragBounds = controller.CurrentIslandScreenBounds;
@@ -390,30 +515,28 @@ public sealed class HeadlessCompositionSmokeTests
 
         controller.ApplyScene(baseScene with
         {
-            Revision = 10,
+            Revision = 12,
             Media = mediaCyan,
             Lyrics = wideAndShortLyrics,
-            Settings = floatingUnlockedSettings,
+            Settings = floatingSettings,
             Suppression = SuppressionFlags.ManualHidden
         });
         Thread.Sleep(40);
-        Assert.False(emittedCommands.TryDequeue(out _)); // Cancelled drag must NOT emit UpdateFloatingPosition!
+        Assert.False(emittedCommands.TryDequeue(out _));
 
-        // Unsuppress -> pill MUST reappear at saved (0.5, 0.85), NOT stuck at uncommitted (220, 180)!
         controller.ApplyScene(baseScene with
         {
-            Revision = 11,
+            Revision = 13,
             Media = mediaCyan with { Clock = clock with { PositionMs = 12_000, AtQpc = Stopwatch.GetTimestamp() } },
             Lyrics = wideAndShortLyrics,
-            Settings = floatingUnlockedSettings,
+            Settings = floatingSettings,
             Suppression = SuppressionFlags.None
         });
-        WaitUntil(() => controller.LastRenderedSceneRevision >= 11, timeoutMs: 1500);
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 13, timeoutMs: 1500);
         RectPx restoredAfterCancelBounds = controller.CurrentIslandScreenBounds;
         Assert.InRange(Math.Abs(restoredAfterCancelBounds.Top - initialSavedBounds.Top), 0, 2);
         Assert.InRange(Math.Abs(restoredAfterCancelBounds.Left - initialSavedBounds.Left), 0, 2);
 
-        // (b) Mid-drag lyric line change (wide line -> tiny 2-char "晴天") MUST keep pill width frozen while dragging!
         int wideCx = (restoredAfterCancelBounds.Left + restoredAfterCancelBounds.Right) / 2;
         int wideCy = (restoredAfterCancelBounds.Top + restoredAfterCancelBounds.Bottom) / 2;
         controller.BeginFloatingDragStep(wideCx, wideCy);
@@ -421,21 +544,56 @@ public sealed class HeadlessCompositionSmokeTests
         int frozenDragWidthPx = controller.CurrentIslandScreenBounds.Width;
         Assert.True(frozenDragWidthPx > 450, $"Expected wide chorus pill width > 450px, got {frozenDragWidthPx}");
 
-        // Jump playback to 28_000ms ("晴天" 2-char line) WHILE STILL DRAGGING!
         controller.ApplyScene(baseScene with
         {
-            Revision = 12,
+            Revision = 14,
             Media = mediaCyan with { Clock = clock with { PositionMs = 28_000, AtQpc = Stopwatch.GetTimestamp() } },
             Lyrics = wideAndShortLyrics,
-            Settings = floatingUnlockedSettings
+            Settings = floatingSettings
         });
-        WaitUntil(() => controller.LastRenderedSceneRevision >= 12, timeoutMs: 1500);
-        Assert.Equal(frozenDragWidthPx, controller.CurrentIslandScreenBounds.Width); // 100% frozen mid-drag!
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 14, timeoutMs: 1500);
+        Assert.Equal(frozenDragWidthPx, controller.CurrentIslandScreenBounds.Width);
 
-        // Release drag -> emits UpdateFloatingPosition cleanly
         controller.EndFloatingDragStep();
         Assert.True(emittedCommands.TryDequeue(out AppCommand? finalDragCmd));
         Assert.Equal(AppCommandKind.UpdateFloatingPosition, finalDragCmd!.Kind);
+
+        // (c) Mixed-DPI expanded drag (PRIMARY 120 DPI -> MON_RIGHT 144 DPI = 1.20x scale):
+        //     _latchedExpandedDesiredWidthPx scales proportionally across monitors so expanded pill width matches dragged DPI!
+        var expandedWideOnPrimary = floatingSettings with
+        {
+            Appearance = floatingSettings.Appearance with
+            {
+                FloatingMonitorId = "PRIMARY",
+                FloatingNormalizedX = 0.5,
+                FloatingNormalizedY = 0.85
+            }
+        };
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 15,
+            Media = mediaCyan with { Clock = clock with { PositionMs = 12_000, AtQpc = Stopwatch.GetTimestamp() } },
+            Lyrics = wideAndShortLyrics,
+            Settings = expandedWideOnPrimary,
+            MiniPlayerExpanded = true
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 15, timeoutMs: 1500);
+        Thread.Sleep(120);
+
+        RectPx primaryExpandedBounds = controller.CurrentIslandScreenBounds;
+        int primaryExpW = primaryExpandedBounds.Width;
+        int expStartCx = (primaryExpandedBounds.Left + primaryExpandedBounds.Right) / 2;
+        int expStartCy = (primaryExpandedBounds.Top + primaryExpandedBounds.Bottom) / 2;
+
+        controller.BeginFloatingDragStep(expStartCx, expStartCy);
+        controller.MoveFloatingDragStep(3840, 600); // Center of MON_RIGHT (144 DPI = 1.50x vs PRIMARY 120 DPI = 1.25x -> 1.20x)
+        int rightMonExpandedDragW = controller.CurrentIslandScreenBounds.Width;
+        int expectedScaledW = IslandGeometryMath.MakeEven((int)Math.Round(primaryExpW * (144.0 / 120.0)));
+        Assert.True(rightMonExpandedDragW >= primaryExpW + 100,
+            $"Expected mixed-DPI expanded drag width to scale up on 144 DPI monitor: primary={primaryExpW}, right={rightMonExpandedDragW}");
+        Assert.InRange(Math.Abs(rightMonExpandedDragW - expectedScaledW), 0, 8); // <= 6px SnapPx(2.0 DIP) spectrum bar pixel-hint delta
+        controller.EndFloatingDragStep();
+        Assert.True(emittedCommands.TryDequeue(out _));
 
         IntPtr foregroundAfter = GetForegroundWindow();
         if (foregroundBefore != IntPtr.Zero)
@@ -445,7 +603,7 @@ public sealed class HeadlessCompositionSmokeTests
     }
 
     [Fact]
-    public void CoverArtPaletteExtractor_DecodesBmpAndClampsWoledPeakLuminance()
+    public void CoverArtPaletteExtractor_DecodesBmp_ClampsWoledPeakOnDark_AndClampsLuma110OnLight()
     {
         byte[] bmp = CreateSolidBmp2x2(b: 80, g: 150, r: 245);
 
@@ -463,6 +621,22 @@ public sealed class HeadlessCompositionSmokeTests
         byte g = (byte)(decoded.SpectrumAccentArgb >> 8);
         byte b = (byte)decoded.SpectrumAccentArgb;
         Assert.True(r <= 240 && g <= 240 && b <= 242);
+
+        var appCover = new AppearanceSettings(SpectrumAccent: AccentMode.CoverAccent);
+        uint lightAccent = CoverArtPaletteExtractor.ResolveSpectrumColorArgb(appCover, decoded.RawChromaAccentArgb, isLight: true);
+        Assert.True(ComputeLuma(lightAccent) <= 110.001);
+
+        var appNeutral = new AppearanceSettings(SpectrumAccent: AccentMode.NeutralGlass);
+        Assert.Equal(CoverArtPaletteExtractor.DefaultNeutralSpectrumArgb, CoverArtPaletteExtractor.ResolveSpectrumColorArgb(appNeutral, null, isLight: false));
+        Assert.Equal(CoverArtPaletteExtractor.DefaultLightNeutralSpectrumArgb, CoverArtPaletteExtractor.ResolveSpectrumColorArgb(appNeutral, null, isLight: true));
+    }
+
+    private static double ComputeLuma(uint argb)
+    {
+        byte r = (byte)(argb >> 16);
+        byte g = (byte)(argb >> 8);
+        byte b = (byte)argb;
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     }
 
     private static void WaitUntil(Func<bool> predicate, int timeoutMs)

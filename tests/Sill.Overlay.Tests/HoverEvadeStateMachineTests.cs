@@ -13,7 +13,7 @@ public sealed class HoverEvadeStateMachineTests
     private static readonly RectPx ExpandedBox = new(1080, 1360, 1480, 1440);  // 400x80 expanded
 
     [Fact]
-    public void AdaptivePollingCadence_IsZeroSuppressed_200MsFar_And8MsInNearZone()
+    public void AdaptivePollingCadence_IsZeroSuppressed_200MsFar_8MsNear_And33MsRestingInKeepOut()
     {
         var sm = new HoverEvadeStateMachine();
         var behavior = new BehaviorSettings();
@@ -41,6 +41,23 @@ public sealed class HoverEvadeStateMachineTests
             sceneSuppressed: false, forceExpandedByScene: false);
         Assert.Equal(OverlayInteractionState.DockedActive, near.State);
         Assert.Equal(8, near.RecommendedPollIntervalMs);
+
+        // Hover onto pill -> GhostClickThrough; after >5000ms cursor idle inside keepOutBox, polls at 33ms!
+        sm.Step(
+            new CursorObservation(1300, 1280, 1420, false, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel,
+            sceneSuppressed: false, forceExpandedByScene: false);
+        var ghost = sm.Step(
+            new CursorObservation(1500, 1280, 1420, false, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel,
+            sceneSuppressed: false, forceExpandedByScene: false);
+        Assert.Equal(OverlayInteractionState.GhostClickThrough, ghost.State);
+
+        var restingInKeepOut = sm.Step(
+            new CursorObservation(7000, 1280, 1420, false, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel,
+            sceneSuppressed: false, forceExpandedByScene: false);
+        Assert.Equal(33, restingInKeepOut.RecommendedPollIntervalMs);
     }
 
     [Fact]
@@ -92,53 +109,132 @@ public sealed class HoverEvadeStateMachineTests
     }
 
     [Fact]
-    public void CtrlHoverSummon_Requires120MsHoldAnd8PxMotion_LatchesOnCtrlRelease_AndCollapses90MsAfterExit()
+    public void CtrlZeroMotionSummon_SummonsStationaryIn200MsEvenFromGhost_ApproachesIn120Ms_AndLatchesOnRelease()
     {
         var sm = new HoverEvadeStateMachine();
         var behavior = new BehaviorSettings(
             MiniPlayerModifier: HotModifiers.Control,
-            MiniPlayerHoldMs: 120,
-            MiniPlayerMinMovePx: 8);
+            MiniPlayerHoldMs: 120);
 
-        sm.Step(new CursorObservation(0, 1050, 1340, false, HotModifiers.None),
+        // 1. Approach summon (started outside enterBox): summons in 120ms with zero minimum-displacement hurdle!
+        sm.Step(new CursorObservation(0, 900, 1320, false, HotModifiers.Control),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
 
-        var ctrlDownParked = sm.Step(new CursorObservation(100, 1280, 1420, false, HotModifiers.Control),
+        var approachedEarly = sm.Step(new CursorObservation(80, 1280, 1420, false, HotModifiers.Control),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
-        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, ctrlDownParked.State);
+        Assert.Equal(OverlayInteractionState.SummonArmed, approachedEarly.State);
+        Assert.False(approachedEarly.IsHoverHidden); // Suppresses EvadingOut while clean Ctrl is held!
 
-        var ctrlHeldNoMove = sm.Step(new CursorObservation(260, 1282, 1420, false, HotModifiers.Control),
+        var approachedExpanded = sm.Step(new CursorObservation(125, 1280, 1420, false, HotModifiers.Control),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
-        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, ctrlHeldNoMove.State);
-        Assert.False(ctrlHeldNoMove.ShouldShowInputWindow);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, approachedExpanded.State);
+        Assert.True(approachedExpanded.IsMiniPlayerExpanded);
+        Assert.True(approachedExpanded.ShouldShowInputWindow);
 
-        var expanded = sm.Step(new CursorObservation(280, 1295, 1415, false, HotModifiers.Control),
-            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
-        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, expanded.State);
-        Assert.True(expanded.IsMiniPlayerExpanded);
-        Assert.True(expanded.ShouldShowInputWindow);
-
-        var latched = sm.Step(new CursorObservation(450, 1350, 1380, false, HotModifiers.None),
+        // Latches open after Ctrl release while cursor stays inside ExpandedBox
+        var latched = sm.Step(new CursorObservation(250, 1320, 1380, false, HotModifiers.None),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
         Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, latched.State);
         Assert.True(latched.ShouldShowInputWindow);
 
-        var exitedOutside = sm.Step(new CursorObservation(500, 800, 900, false, HotModifiers.None),
+        // Exits cleanly when cursor moves outside ExpandedBox
+        var exited = sm.Step(new CursorObservation(300, 700, 800, false, HotModifiers.None),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
-        Assert.Equal(OverlayInteractionState.DockedActive, exitedOutside.State);
-        Assert.False(exitedOutside.ShouldShowInputWindow);
+        Assert.Equal(OverlayInteractionState.DockedActive, exited.State);
+        Assert.False(exited.ShouldShowInputWindow);
 
-        sm.NotifyTrackAndSongMaxWidth("song-2", candidateWidthPx: 760, maxAllowedWidthPx: 900);
-        sm.Step(new CursorObservation(600, 1280, 1415, false, HotModifiers.Control),
+        // 2. Stationary zero-motion summon right after pill vanished into GhostClickThrough: 200ms stationary hold!
+        sm.Step(new CursorObservation(400, 1280, 1420, false, HotModifiers.None),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
-        var reExpanded = sm.Step(new CursorObservation(740, 1300, 1405, false, HotModifiers.Control),
+        var vanished = sm.Step(new CursorObservation(600, 1280, 1420, false, HotModifiers.None),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
-        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, reExpanded.State);
+        Assert.Equal(OverlayInteractionState.GhostClickThrough, vanished.State);
 
-        var exitedIntoKeepOut = sm.Step(new CursorObservation(780, 1550, 1420, false, HotModifiers.None),
+        // Press Ctrl with 0px cursor movement at (1280, 1420)
+        var holdStart = sm.Step(new CursorObservation(700, 1280, 1420, false, HotModifiers.Control),
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
-        Assert.Equal(OverlayInteractionState.EvadingOut, exitedIntoKeepOut.State);
-        Assert.False(exitedIntoKeepOut.ShouldShowInputWindow);
+        Assert.Equal(OverlayInteractionState.GhostClickThrough, holdStart.State);
+        Assert.Equal(8, holdStart.RecommendedPollIntervalMs);
+
+        // At +150ms (< 200ms stationary requirement): still GhostClickThrough
+        var hold150 = sm.Step(new CursorObservation(850, 1280, 1420, false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.Equal(OverlayInteractionState.GhostClickThrough, hold150.State);
+
+        // At +205ms (>= 200ms): zero-motion summon materializes directly into MiniPlayerExpanded!
+        var stationaryExpanded = sm.Step(new CursorObservation(905, 1280, 1420, false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, stationaryExpanded.State);
+        Assert.True(stationaryExpanded.ShouldShowInputWindow);
+    }
+
+    [Fact]
+    public void CtrlChordSafety_RejectsCtrlShortcuts_ExtraModifiers_AndWheelZoomWithoutEatingInput()
+    {
+        var sm = new HoverEvadeStateMachine();
+        var behavior = new BehaviorSettings(MiniPlayerModifier: HotModifiers.Control, MiniPlayerHoldMs: 120);
+
+        // 1. Typing Ctrl+C (ForeignKeyDown = true) at +60ms contaminates the hold so +250ms NEVER summons!
+        sm.Step(new CursorObservation(0, 1280, 1420, false, HotModifiers.Control, ForeignKeyDown: false),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        sm.Step(new CursorObservation(60, 1280, 1420, false, HotModifiers.Control, ForeignKeyDown: true),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        var afterChord = sm.Step(new CursorObservation(260, 1280, 1420, false, HotModifiers.Control, ForeignKeyDown: false),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, afterChord.State);
+        Assert.False(afterChord.ShouldShowInputWindow);
+
+        // Release Ctrl to reset contamination
+        sm.Step(new CursorObservation(500, 700, 800, false, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        sm.Step(new CursorObservation(700, 700, 800, false, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+
+        // 2. Summon cleanly, then press a foreign key (Ctrl+S) BEFORE any button/drag interaction -> collapses immediately!
+        sm.Step(new CursorObservation(800, 900, 1340, false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        var expanded = sm.Step(new CursorObservation(950, 1280, 1410, false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, expanded.State);
+
+        var collapsedByCtrlS = sm.Step(new CursorObservation(1000, 1280, 1410, false, HotModifiers.Control, ForeignKeyDown: true),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, collapsedByCtrlS.State);
+        Assert.False(collapsedByCtrlS.ShouldShowInputWindow);
+
+        // 3. NotifyWheelCollapsed (Ctrl+Scroll) collapses MiniPlayerExpanded AND keeps current Ctrl hold contaminated!
+        sm.Step(new CursorObservation(1200, 700, 800, false, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        sm.Step(new CursorObservation(1450, 700, 800, false, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        sm.Step(new CursorObservation(1500, 900, 1340, false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        var expandedBeforeWheel = sm.Step(new CursorObservation(1650, 1280, 1410, false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, expandedBeforeWheel.State);
+
+        sm.NotifyWheelCollapsed(1660, shouldEvadeIntoKeepOut: true);
+        var nextTickStillScrolling = sm.Step(new CursorObservation(1900, 1280, 1410, false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, nextTickStillScrolling.State);
+        Assert.False(nextTickStillScrolling.ShouldShowInputWindow);
+
+        // 4. Transient 150ms post-click dragLocked tail blocks summon temporarily WITHOUT permanently contaminating Ctrl!
+        sm.Step(new CursorObservation(2000, 700, 800, MouseButtonDown: true, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        sm.Step(new CursorObservation(2020, 700, 800, MouseButtonDown: false, HotModifiers.None), // mouse-up at 2020 -> dragLocked until 2170
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+
+        // Press Ctrl at 2060 (40ms after mouse-up, inside 150ms tail, mouse button NOT down): must NOT permanently contaminate!
+        var duringTail = sm.Step(new CursorObservation(2060, 900, 1340, MouseButtonDown: false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, duringTail.State);
+
+        // Once 150ms post-click tail & 120ms approach hold both elapse (at 2200), same Ctrl hold summons cleanly!
+        var summonedAfterTail = sm.Step(new CursorObservation(2200, 1280, 1410, MouseButtonDown: false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, summonedAfterTail.State);
+        Assert.True(summonedAfterTail.ShouldShowInputWindow);
     }
 
     [Fact]
@@ -231,19 +327,16 @@ public sealed class HoverEvadeStateMachineTests
         var topPill = new RectPx(1150, 0, 1410, 52);
         var topExpanded = new RectPx(1100, 0, 1460, 96);
 
-        // Cursor far down at Y = 900 -> 200ms poll
         var far = sm.Step(new CursorObservation(0, 1280, 900, false, HotModifiers.None),
             Monitor, topPill, topExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
             sceneSuppressed: false, forceExpandedByScene: false, dockMode: IslandDockMode.Top);
         Assert.Equal(200, far.RecommendedPollIntervalMs);
 
-        // Cursor in top near-zone (Y = 120 <= 240) -> 8ms poll
         var near = sm.Step(new CursorObservation(20, 800, 120, false, HotModifiers.None),
             Monitor, topPill, topExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
             sceneSuppressed: false, forceExpandedByScene: false, dockMode: IslandDockMode.Top);
         Assert.Equal(8, near.RecommendedPollIntervalMs);
 
-        // Hover onto top pill -> EvadingOut with negative TranslateYPx (-Y upward into rcMonitor.top!)
         var evade = sm.Step(new CursorObservation(30, 1280, 24, false, HotModifiers.None),
             Monitor, topPill, topExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
             sceneSuppressed: false, forceExpandedByScene: false, dockMode: IslandDockMode.Top);
@@ -254,61 +347,88 @@ public sealed class HoverEvadeStateMachineTests
     }
 
     [Fact]
-    public void FloatingMode_UnlockedStaysDraggable_LockedBecomesZeroLatencyClickThroughWithDirectionalKeepOut()
+    public void FloatingMode_PassiveIsClickThrough_MidDragCtrlReleaseStaysAlive_AndPostDropGracePreventsVanish()
     {
         var sm = new HoverEvadeStateMachine();
         var behavior = new BehaviorSettings(HoverRestoreDelayMs: 160);
-        var leftFloatingPill = new RectPx(60, 200, 280, 252);     // 220px wide near left edge
-        var leftFloatingExpanded = new RectPx(60, 200, 320, 296);
+        var floatingPill = new RectPx(60, 200, 280, 252);     // 220px wide near left edge
+        var floatingExpanded = new RectPx(60, 200, 320, 296);
 
         sm.NotifyTrackAndSongMaxWidth("float-song", candidateWidthPx: 720, maxAllowedWidthPx: 900);
 
-        // 1. Unlocked Floating: hovering right on top of the pill NEVER evades, and ShouldShowInputWindow == true!
-        var unlockedHover = sm.Step(
-            new CursorObservation(0, 150, 225, false, HotModifiers.None),
-            Monitor, leftFloatingPill, leftFloatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
+        // 1. Passive Floating mode: ALWAYS 0.0ms click-through (ShouldShowInputWindow == false)
+        var idle = sm.Step(
+            new CursorObservation(0, 1800, 900, false, HotModifiers.None),
+            Monitor, floatingPill, floatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
             sceneSuppressed: false, forceExpandedByScene: false,
-            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left, isFloatingUnlocked: true);
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left);
+        Assert.Equal(OverlayInteractionState.DockedActive, idle.State);
+        Assert.False(idle.ShouldShowInputWindow);
+        Assert.Equal(200, idle.RecommendedPollIntervalMs);
 
-        Assert.Equal(OverlayInteractionState.DockedActive, unlockedHover.State);
-        Assert.False(unlockedHover.IsHoverHidden);
-        Assert.True(unlockedHover.ShouldShowInputWindow);
-
-        // 2. Lock Floating while cursor is away -> ShouldShowInputWindow immediately drops to false (0.0ms click-through!)
-        var lockedIdle = sm.Step(
-            new CursorObservation(100, 1800, 900, false, HotModifiers.None),
-            Monitor, leftFloatingPill, leftFloatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
+        // 2. Passive hover without Ctrl -> OpticalDissolve vanish + rightward W_max KeepOut
+        var evade = sm.Step(
+            new CursorObservation(50, 150, 225, false, HotModifiers.None),
+            Monitor, floatingPill, floatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
             sceneSuppressed: false, forceExpandedByScene: false,
-            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left, isFloatingUnlocked: false);
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left);
+        Assert.Equal(OverlayInteractionState.EvadingOut, evade.State);
+        Assert.False(evade.ShouldShowInputWindow);
+        Assert.Equal(0f, sm.EvaluateVisualSample(110, VanishStyle.SlideIntoBezel, 52f, 1.25, IslandDockMode.Floating).TranslateYPx, precision: 4);
 
-        Assert.Equal(OverlayInteractionState.DockedActive, lockedIdle.State);
-        Assert.False(lockedIdle.ShouldShowInputWindow);
-        Assert.Equal(200, lockedIdle.RecommendedPollIntervalMs); // Far from floating pill -> 200ms
+        // 3. Hold Ctrl stationary at (150, 225) for 200ms -> summons MiniPlayerExpanded!
+        sm.Step(new CursorObservation(220, 150, 225, false, HotModifiers.Control),
+            Monitor, floatingPill, floatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false,
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left);
+        var summoned = sm.Step(new CursorObservation(430, 150, 225, false, HotModifiers.Control),
+            Monitor, floatingPill, floatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false,
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, summoned.State);
+        Assert.True(summoned.ShouldShowInputWindow);
 
-        // 3. Hover locked floating pill -> OpticalDissolve vanish (TranslateYPx == 0) + rightward W_max KeepOut [~15 .. ~825]
-        sm.Step(
-            new CursorObservation(120, 150, 225, false, HotModifiers.None),
-            Monitor, leftFloatingPill, leftFloatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
-            sceneSuppressed: false, forceExpandedByScene: false,
-            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left, isFloatingUnlocked: false);
+        // 4. Begin 240Hz drag (pointerCaptureActive = true) and release Ctrl mid-drag (even if cursor flicks ahead of pill!)
+        var draggedPill = new RectPx(500, 400, 720, 452);
+        var draggedExpanded = new RectPx(500, 400, 760, 496);
+        var midDragCtrlReleased = sm.Step(
+            new CursorObservation(500, 820, 520, MouseButtonDown: true, HotModifiers.None),
+            Monitor, draggedPill, draggedExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false,
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Center, pointerCaptureActive: true);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, midDragCtrlReleased.State);
+        Assert.True(midDragCtrlReleased.ShouldShowInputWindow);
 
-        var sample = sm.EvaluateVisualSample(180, VanishStyle.SlideIntoBezel, 52f, 1.25, IslandDockMode.Floating);
-        Assert.Equal(0f, sample.TranslateYPx, precision: 4); // Floating ALWAYS dissolves in place
+        // 5. Mouse-up commits drag (NotifyDragCommitted):
+        //    - While cursor stays inside expanded pill, header stays open
+        //    - When cursor leaves expanded pill (even inside passive enterBox / keepOutBox), transitions to DockedActive
+        //      (0.0ms click-through, NOT EvadingOut!) until cursor exits enterBox once!
+        sm.NotifyDragCommitted(550);
+        var stillInsideAfterDrop = sm.Step(
+            new CursorObservation(560, 600, 480, MouseButtonDown: false, HotModifiers.None),
+            Monitor, draggedPill, draggedExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false,
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Center, pointerCaptureActive: false);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, stillInsideAfterDrop.State);
 
-        var ghostInRightwardCorridor = sm.Step(
-            new CursorObservation(350, 620, 225, false, HotModifiers.None), // Outside 220px pill, INSIDE 720px rightward W_max corridor!
-            Monitor, leftFloatingPill, leftFloatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
-            sceneSuppressed: false, forceExpandedByScene: false,
-            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left, isFloatingUnlocked: false);
-        Assert.Equal(OverlayInteractionState.GhostClickThrough, ghostInRightwardCorridor.State);
+        // Cursor moves into passive enterBox outside expanded rect (or header collapses) -> DockedActive, zero vanish!
+        var collapsedInEnter = sm.Step(
+            new CursorObservation(600, 600, 392, MouseButtonDown: false, HotModifiers.None), // Inside enterBox [485..735, 387..465], outside draggedExpanded [400..496]
+            Monitor, draggedPill, draggedExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false,
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Center, pointerCaptureActive: false);
+        Assert.Equal(OverlayInteractionState.DockedActive, collapsedInEnter.State);
+        Assert.False(collapsedInEnter.IsHoverHidden);
+        Assert.False(collapsedInEnter.ShouldShowInputWindow);
+        Assert.True(sm.IsPostDropNoEvadeActive);
 
-        // 4. Unlocking while GhostClickThrough immediately reveals back to DockedActive so user can grab it!
-        var revealedOnUnlock = sm.Step(
-            new CursorObservation(400, 620, 225, false, HotModifiers.None),
-            Monitor, leftFloatingPill, leftFloatingExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel,
-            sceneSuppressed: false, forceExpandedByScene: false,
-            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Left, isFloatingUnlocked: true);
-        Assert.Equal(OverlayInteractionState.DockedActive, revealedOnUnlock.State);
-        Assert.True(revealedOnUnlock.ShouldShowInputWindow);
+        // Once cursor leaves enterBox cleanly -> postDropNoEvade clears, re-arming normal hover-evade for future approaches!
+        var outsideEnter = sm.Step(
+            new CursorObservation(650, 900, 700, MouseButtonDown: false, HotModifiers.None),
+            Monitor, draggedPill, draggedExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false,
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Center, pointerCaptureActive: false);
+        Assert.Equal(OverlayInteractionState.DockedActive, outsideEnter.State);
+        Assert.False(sm.IsPostDropNoEvadeActive);
+
+        var nextApproachEvades = sm.Step(
+            new CursorObservation(700, 600, 425, MouseButtonDown: false, HotModifiers.None),
+            Monitor, draggedPill, draggedExpanded, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false,
+            dockMode: IslandDockMode.Floating, horizontalAnchor: HorizontalGrowthAnchor.Center, pointerCaptureActive: false);
+        Assert.Equal(OverlayInteractionState.EvadingOut, nextApproachEvades.State);
     }
 }
