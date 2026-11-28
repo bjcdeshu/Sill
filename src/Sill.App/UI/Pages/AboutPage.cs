@@ -12,6 +12,7 @@ using Sill.App.Services;
 using Sill.App.UI.Controls;
 using Sill.Contracts;
 
+using ThemeMode = Sill.Contracts.ThemeMode;
 using WpfButton = System.Windows.Controls.Button;
 using WpfClipboard = System.Windows.Clipboard;
 using WpfOrientation = System.Windows.Controls.Orientation;
@@ -201,7 +202,7 @@ public sealed class AboutPage : IStudioPage
                 return clean;
             }
         }
-        return "0.2.0";
+        return "0.3.0";
     }
 
     private void RefreshDiagnostics(OverlayScene scene)
@@ -220,22 +221,28 @@ public sealed class AboutPage : IStudioPage
         }
 
         AppearanceSettings app = scene.Settings.Appearance;
+        string themeLabel = app.Theme switch
+        {
+            ThemeMode.Light => "浅色",
+            ThemeMode.Dark => "深色",
+            _ => SillTheme.IsLight(app, scene.Environment, ThemeSurface.Island) ? "跟随系统（浅色）" : "跟随系统（深色）"
+        };
         string dockLabel = app.DockMode switch
         {
             IslandDockMode.Top => "上吸附",
-            IslandDockMode.Floating => app.FloatingLocked ? "自由灵动药丸（已锁定穿透）" : "自由灵动药丸（可拖拽）",
+            IslandDockMode.Floating => "灵动药丸",
             _ => "下吸附（默认）"
         };
         string shapeLabel = app.DockMode == IslandDockMode.Floating
             ? "全胶囊 R=H/2"
             : (app.Shape == GlassShape.FlushBottomTab ? "齐边无耳玻璃坞 A" : "磁吸微缝胶囊 B");
-        int opacityPct = WinShunStudioTokens.ArgbToOpacityPercent(app.GlassTintArgb);
-        _dockDiagValue.Text = $"{dockLabel} · {shapeLabel} · 缩放 {app.ScalePercent}% · 底色 {opacityPct}%";
+        int opacityPct = SillTheme.GlassOpacityPercent(app.GlassTintArgb);
+        _dockDiagValue.Text = $"{themeLabel} · {dockLabel} · {shapeLabel} · 缩放 {app.ScalePercent}% · 底色 {opacityPct}%";
 
         OverlayActivity activity = _coordinator.CurrentOverlayActivity;
         if (!app.GlassBlurEnabled || opacityPct >= 98)
         {
-            _backdropDiagValue.Text = opacityPct >= 98 ? "经典纯黑不透明模式（零模糊开销）" : "已手动关闭毛玻璃模糊";
+            _backdropDiagValue.Text = opacityPct >= 98 ? "100% 纯色不透明模式（零模糊开销）" : "已手动关闭毛玻璃模糊";
         }
         else if (!scene.Environment.TransparencyEffectsAllowed)
         {

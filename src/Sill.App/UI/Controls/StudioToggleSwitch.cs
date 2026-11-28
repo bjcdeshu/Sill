@@ -216,12 +216,12 @@ public sealed class StudioToggleSwitch : FrameworkElement
             {
                 dc.PushOpacity(1.0 - p);
                 Rect strokeRect = StudioRender.SnapHairlineRect(fullRect, dpi, 1.0);
-                var borderBrush = _isHovered
-                    ? WinShunStudioTokens.SecondaryTextBrush
-                    : WinShunStudioTokens.ToggleOffBorderBrush;
+                var borderPen = _isHovered
+                    ? WinShunStudioTokens.SecondaryTextPen
+                    : WinShunStudioTokens.ToggleOffBorderPen;
                 dc.DrawRoundedRectangle(
                     WinShunStudioTokens.PillTrackBrush,
-                    new WpfPen(borderBrush, 1.0),
+                    borderPen,
                     strokeRect,
                     9.5,
                     9.5);

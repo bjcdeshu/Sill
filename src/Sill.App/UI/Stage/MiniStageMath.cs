@@ -105,7 +105,7 @@ public static class MiniStageMath
             : appearance.Vanish;
 
     public static bool IsHoverEvadeActive(AppearanceSettings appearance, BehaviorSettings behavior) =>
-        behavior.HoverHide && !(appearance.DockMode == IslandDockMode.Floating && !appearance.FloatingLocked);
+        behavior.HoverHide;
 
     public static string DescribeHorizontalGrowthAnchor(double? normalizedX)
     {

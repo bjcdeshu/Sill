@@ -712,12 +712,107 @@ public sealed class SceneCoordinatorTests
         Assert.Equal("DISPLAY2", coordinator.CurrentScene.Settings.Appearance.FloatingMonitorId);
 
         await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ToggleFloatingLock));
-        Assert.True(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
+        Assert.False(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
 
         await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ResetFloatingPosition));
         Assert.Equal(AppearanceSettings.DefaultFloatingNormalizedX, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedX);
         Assert.Equal(AppearanceSettings.DefaultFloatingNormalizedY, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedY);
         Assert.Null(coordinator.CurrentScene.Settings.Appearance.FloatingMonitorId);
         Assert.False(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
+    }
+
+    [Fact]
+    public async Task SetTransientAppearance_UpdatesLiveSceneWithoutDiskWrites_AndSchemaV3MigratesCleanly()
+    {
+        var time = new FakeTimeSource();
+        var media = new FakeMediaModule();
+        var lyrics = new FakeLyricsModule
+        {
+            // Simulate v0.2.0 SchemaVersion 2 user with untouched 54% default tint (0x8A16161A), custom 115% scale, MicroGapPill, and legacy FloatingLocked=true
+            StoredState = new UserState(
+                SchemaVersion: 2,
+                Revision: 4,
+                Settings: AppSettings.CreateDefault() with
+                {
+                    Appearance = new AppearanceSettings(
+                        Shape: GlassShape.MicroGapPill,
+                        ScalePercent: 115,
+                        GlassTintArgb: AppearanceSettings.LegacyDefaultGlassTintArgb,
+                        FloatingLocked: true)
+                },
+                TrackOverrides: new Dictionary<string, TrackPreference>(StringComparer.Ordinal),
+                AppliedImportFingerprints: new[] { "v2-fp" })
+        };
+        var overlay = new FakeOverlayModule();
+
+        using var coordinator = new SceneCoordinator(media, lyrics, overlay, @"C:\Temp\SillSchemaV3Test", new NoOpStartupRegistrationService(), time);
+        await coordinator.StartAsync();
+
+        // Startup upgrades SchemaVersion 2 -> 3, upgrades untouched 0x8A16161A -> 0x5916161A (35%), sanitizes FloatingLocked=false, and preserves ScalePercent=115 & Shape=MicroGapPill!
+        Assert.Equal(3, coordinator.CurrentUserState.SchemaVersion);
+        Assert.Equal(AppearanceSettings.DefaultGlassTintArgb, coordinator.CurrentScene.Settings.Appearance.GlassTintArgb);
+        Assert.Equal(35, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
+        Assert.Equal(115, coordinator.CurrentScene.Settings.Appearance.ScalePercent);
+        Assert.Equal(GlassShape.MicroGapPill, coordinator.CurrentScene.Settings.Appearance.Shape);
+        Assert.False(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
+
+        long persistedRevBeforeDrag = lyrics.StoredState.Revision;
+
+        // Live slider drag via SetTransientAppearance updates CurrentScene immediately with ZERO disk commits
+        coordinator.SetTransientAppearance(a => a with { GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, 75) });
+        Assert.Equal(75, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
+        Assert.Equal(35, SillTheme.GlassOpacityPercent(coordinator.CurrentUserState.Settings.Appearance.GlassTintArgb));
+        Assert.Equal(persistedRevBeforeDrag, lyrics.StoredState.Revision);
+
+        // Clearing transient preview restores persisted 35%
+        coordinator.SetTransientAppearance(null);
+        Assert.Equal(35, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
+        Assert.Equal(persistedRevBeforeDrag, lyrics.StoredState.Revision);
+
+        // Owner-scoped ClearTransientAppearanceIfCurrent protects a newer flyout's active mutator from stale cleanup!
+        Func<AppearanceSettings, AppearanceSettings> flyoutAMutator = a => a with { GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, 60) };
+        Func<AppearanceSettings, AppearanceSettings> flyoutBMutator = a => a with { GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, 82) };
+        coordinator.SetTransientAppearance(flyoutAMutator);
+        coordinator.SetTransientAppearance(flyoutBMutator);
+        Assert.False(coordinator.ClearTransientAppearanceIfCurrent(flyoutAMutator));
+        Assert.Equal(82, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
+        Assert.True(coordinator.ClearTransientAppearanceIfCurrent(flyoutBMutator));
+        Assert.Equal(35, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
+
+        // Verify custom user opacity (e.g. 72%) and custom RGB (0x8A223344) on SchemaVersion 2 are preserved verbatim!
+        UserState customOpacityV2 = SceneCoordinator.UpgradeAndSanitizeState(new UserState(
+            SchemaVersion: 2,
+            Revision: 5,
+            Settings: AppSettings.CreateDefault() with
+            {
+                Appearance = new AppearanceSettings(GlassTintArgb: SillTheme.WithGlassOpacityPercent(AppearanceSettings.LegacyDefaultGlassTintArgb, 72))
+            },
+            TrackOverrides: new Dictionary<string, TrackPreference>(),
+            AppliedImportFingerprints: Array.Empty<string>()));
+        Assert.Equal(3, customOpacityV2.SchemaVersion);
+        Assert.Equal(72, SillTheme.GlassOpacityPercent(customOpacityV2.Settings.Appearance.GlassTintArgb));
+
+        UserState customRgbV2 = SceneCoordinator.UpgradeAndSanitizeState(new UserState(
+            SchemaVersion: 2,
+            Revision: 5,
+            Settings: AppSettings.CreateDefault() with
+            {
+                Appearance = new AppearanceSettings(GlassTintArgb: 0x8A223344u)
+            },
+            TrackOverrides: new Dictionary<string, TrackPreference>(),
+            AppliedImportFingerprints: Array.Empty<string>()));
+        Assert.Equal(0x8A223344u, customRgbV2.Settings.Appearance.GlassTintArgb);
+
+        // Verify SchemaVersion 3 user who explicitly chooses 54% (0x8A16161A) keeps 54%!
+        UserState explicit54OnV3 = SceneCoordinator.UpgradeAndSanitizeState(new UserState(
+            SchemaVersion: 3,
+            Revision: 2,
+            Settings: AppSettings.CreateDefault() with
+            {
+                Appearance = new AppearanceSettings(GlassTintArgb: AppearanceSettings.LegacyDefaultGlassTintArgb)
+            },
+            TrackOverrides: new Dictionary<string, TrackPreference>(),
+            AppliedImportFingerprints: Array.Empty<string>()));
+        Assert.Equal(AppearanceSettings.LegacyDefaultGlassTintArgb, explicit54OnV3.Settings.Appearance.GlassTintArgb);
     }
 }

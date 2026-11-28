@@ -10,7 +10,6 @@ using System.Windows.Threading;
 using Sill.App.UI.Controls;
 using Sill.Contracts;
 
-using WpfBrushes = System.Windows.Media.Brushes;
 using WpfButton = System.Windows.Controls.Button;
 using WpfColor = System.Windows.Media.Color;
 using WpfCursors = System.Windows.Input.Cursors;
@@ -25,12 +24,13 @@ namespace Sill.App.UI.Stage;
 
 /// <summary>
 /// Interactive Top Live Mini-Stage Preview hero card at the top of the Appearance page.
-/// Renders Top Bezel, Bottom Bezel, and Draggable Floating Pill in real time with live
-/// karaoke sweep, glass opacity/blur optical clarity, center-snap guides, and hover-evade demo.
+/// Supports both Light and Dark desktop/taskbar/island optics, live karaoke sweep,
+/// center-snap guides, hover-evade demo, and always-draggable Floating Pill positioning.
 /// </summary>
 public sealed class MiniStagePreview : Border, IDisposable
 {
     private readonly MiniStageCanvasVisual _stageVisual;
+    private readonly StudioBadge _themeBadge;
     private readonly StudioBadge _dockBadge;
     private readonly StudioBadge _shapeBadge;
     private readonly StudioBadge _scaleBadge;
@@ -60,7 +60,7 @@ public sealed class MiniStagePreview : Border, IDisposable
         rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        // Left: 332x192 dark monitor bezel housing 320x180 stage canvas
+        // Left: 332x192 monitor bezel housing 320x180 stage canvas
         var bezelBorder = new Border
         {
             Width = 332,
@@ -75,7 +75,7 @@ public sealed class MiniStagePreview : Border, IDisposable
         _stageVisual = new MiniStageCanvasVisual(initialState);
         _stageVisual.FloatingPositionDragged += (nx, ny, committed) =>
         {
-            UpdateFloatingReadout(nx, ny, _state.FloatingLocked, highlight: !committed);
+            UpdateFloatingReadout(nx, ny, highlight: !committed);
             FloatingPositionChanged?.Invoke(nx, ny, committed);
         };
         _stageVisual.DemoFinished += () =>
@@ -109,10 +109,12 @@ public sealed class MiniStagePreview : Border, IDisposable
         infoGrid.Children.Add(headerRow);
 
         var badgesWrap = new WrapPanel { Orientation = WpfOrientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+        _themeBadge = new StudioBadge("", StudioBadgeKind.Neutral) { Margin = new Thickness(0, 0, 6, 6) };
         _dockBadge = new StudioBadge("", StudioBadgeKind.Accent) { Margin = new Thickness(0, 0, 6, 6) };
         _shapeBadge = new StudioBadge("", StudioBadgeKind.Neutral) { Margin = new Thickness(0, 0, 6, 6) };
         _scaleBadge = new StudioBadge("", StudioBadgeKind.Neutral) { Margin = new Thickness(0, 0, 6, 6) };
         _opacityBadge = new StudioBadge("", StudioBadgeKind.Neutral) { Margin = new Thickness(0, 0, 6, 6) };
+        badgesWrap.Children.Add(_themeBadge);
         badgesWrap.Children.Add(_dockBadge);
         badgesWrap.Children.Add(_shapeBadge);
         badgesWrap.Children.Add(_scaleBadge);
@@ -178,10 +180,12 @@ public sealed class MiniStagePreview : Border, IDisposable
         _state = next;
         _stageVisual.ApplyState(next, animate && _isActiveVisible);
 
+        _themeBadge.Update(next.IsLightIsland ? "浅色玻璃" : "深色玻璃", StudioBadgeKind.Neutral);
+
         string dockText = next.DockMode switch
         {
             IslandDockMode.Top => "上吸附",
-            IslandDockMode.Floating => "自由灵动药丸",
+            IslandDockMode.Floating => "灵动药丸",
             _ => "下吸附 · 默认"
         };
         _dockBadge.Update(dockText, StudioBadgeKind.Accent);
@@ -193,14 +197,14 @@ public sealed class MiniStagePreview : Border, IDisposable
 
         _scaleBadge.Update($"缩放 {next.ScalePercent}%", StudioBadgeKind.Neutral);
         string blurSuffix = next.GlassOpacityPercent >= 98
-            ? "纯黑"
+            ? "纯色"
             : (next.GlassBlurEnabled ? "毛玻璃" : "无模糊");
         _opacityBadge.Update($"底色 {next.GlassOpacityPercent}% · {blurSuffix}", StudioBadgeKind.Neutral);
 
         if (next.DockMode == IslandDockMode.Floating)
         {
             _floatingCoordText.Visibility = Visibility.Visible;
-            UpdateFloatingReadout(next.FloatingNormalizedX, next.FloatingNormalizedY, next.FloatingLocked, highlight: false);
+            UpdateFloatingReadout(next.FloatingNormalizedX, next.FloatingNormalizedY, highlight: false);
         }
         else
         {
@@ -211,21 +215,17 @@ public sealed class MiniStagePreview : Border, IDisposable
             (next.DockMode == IslandDockMode.Bottom && next.TaskbarEdge == StageTaskbarEdge.Bottom) ||
             (next.DockMode == IslandDockMode.Top && next.TaskbarEdge == StageTaskbarEdge.Top);
 
+        _contextHintText.Foreground = WinShunStudioTokens.SecondaryTextBrush;
         if (next.DockMode == IslandDockMode.Floating)
         {
-            _contextHintText.Foreground = WinShunStudioTokens.SecondaryTextBrush;
-            _contextHintText.Text = next.FloatingLocked
-                ? "位置已锁定：支持 0ms 跨进程鼠标直穿，移入左侧微缩药丸可实时预览雾化闪避。"
-                : "位置未锁定：可直接在左侧微缩屏幕或真实桌面上拖动药丸定位；锁定后恢复鼠标穿透。";
+            _contextHintText.Text = "可在左侧微缩舞台直接拖拽药丸定位；真实桌面上平时自动隐身穿透，按住 Ctrl 移入药丸即可切歌或拖拽定位。";
         }
         else if (sameEdgeTaskbar)
         {
-            _contextHintText.Foreground = WinShunStudioTokens.SecondaryTextBrush;
             _contextHintText.Text = "鼠标移入左侧微缩词岛即可实时体验「缩回边框 / 雾化渐隐」避让动效（当前停靠边与系统任务栏同侧）。";
         }
         else
         {
-            _contextHintText.Foreground = WinShunStudioTokens.SecondaryTextBrush;
             _contextHintText.Text = "鼠标移入左侧微缩词岛即可实时预览避让动效；前景歌词、专辑封面与频谱始终保持 100% 锐利清晰。";
         }
 
@@ -236,22 +236,19 @@ public sealed class MiniStagePreview : Border, IDisposable
                 _demoEvadeButton,
                 next.EvadeActive
                     ? "在微缩舞台中播放一次悬停闪避与恢复动画"
-                    : (next.DockMode == IslandDockMode.Floating && !next.FloatingLocked
-                        ? "未锁定的自由药丸处于可拖拽态，锁定后可预览闪避"
-                        : "请先在「快捷键与行为」页开启鼠标移入自动隐身避让"));
+                    : "请先在「快捷键与行为」页开启鼠标移入自动隐身避让");
         }
     }
 
-    private void UpdateFloatingReadout(double nx, double ny, bool locked, bool highlight)
+    private void UpdateFloatingReadout(double nx, double ny, bool highlight)
     {
         string anchorDesc = MiniStageMath.DescribeHorizontalGrowthAnchor(nx);
-        string lockLabel = locked ? "已锁定" : "可拖拽";
         _floatingCoordText.Foreground = highlight
             ? WinShunStudioTokens.AccentCyanBrush
             : WinShunStudioTokens.SecondaryTextBrush;
         _floatingCoordText.Text = string.Create(
             CultureInfo.InvariantCulture,
-            $"坐标 X {nx * 100:0}% · Y {ny * 100:0}% ({anchorDesc} · {lockLabel})");
+            $"坐标 X {nx * 100:0}% · Y {ny * 100:0}% ({anchorDesc})");
     }
 
     public void Dispose()
@@ -263,23 +260,66 @@ public sealed class MiniStagePreview : Border, IDisposable
 
     private sealed class MiniStageCanvasVisual : FrameworkElement, IDisposable
     {
-        private static readonly SolidColorBrush FauxWindowFill = Freeze(WpfColor.FromArgb(0x0C, 0xFF, 0xFF, 0xFF));
-        private static readonly WpfPen FauxWindowBorder = FreezePen(WpfColor.FromArgb(0x14, 0xFF, 0xFF, 0xFF), 1.0);
-        private static readonly SolidColorBrush FauxDotBrush = Freeze(WpfColor.FromArgb(0x2E, 0xFF, 0xFF, 0xFF));
-        private static readonly SolidColorBrush TaskbarDotBrush = Freeze(WpfColor.FromArgb(0x45, 0xFF, 0xFF, 0xFF));
-        private static readonly SolidColorBrush CoverGradBrush = Freeze(WpfColor.FromRgb(0x38, 0x67, 0x8F));
+        // Dark desktop stage brushes
+        private static readonly LinearGradientBrush DarkWallpaperBrush = CreateWallpaper(
+            WpfColor.FromRgb(0x16, 0x1C, 0x2B),
+            WpfColor.FromRgb(0x12, 0x14, 0x1D),
+            WpfColor.FromRgb(0x1A, 0x15, 0x25));
+        private static readonly RadialGradientBrush DarkGlowCyanBrush = CreateRadialGlow(WpfColor.FromArgb(0x2C, 0x7D, 0xD3, 0xFC));
+        private static readonly RadialGradientBrush DarkGlowVioletBrush = CreateRadialGlow(WpfColor.FromArgb(0x22, 0xA7, 0x8B, 0xFA));
+        private static readonly SolidColorBrush DarkFauxWindowFill = Freeze(WpfColor.FromArgb(0x0E, 0xFF, 0xFF, 0xFF));
+        private static readonly WpfPen DarkFauxWindowBorder = FreezePen(WpfColor.FromArgb(0x16, 0xFF, 0xFF, 0xFF), 1.0);
+        private static readonly SolidColorBrush DarkFauxDotBrush = Freeze(WpfColor.FromArgb(0x2E, 0xFF, 0xFF, 0xFF));
+
+        // Light desktop stage brushes (#DCE8F7 -> #EEF1F8 -> #F3E9F4, faux window #B3FFFFFF / #1A0A0C12)
+        private static readonly LinearGradientBrush LightWallpaperBrush = CreateWallpaper(
+            WpfColor.FromRgb(0xDC, 0xE8, 0xF7),
+            WpfColor.FromRgb(0xEE, 0xF1, 0xF8),
+            WpfColor.FromRgb(0xF3, 0xE9, 0xF4));
+        private static readonly RadialGradientBrush LightGlowSkyBrush = CreateRadialGlow(WpfColor.FromArgb(0x36, 0x56, 0xB4, 0xF8));
+        private static readonly RadialGradientBrush LightGlowRoseBrush = CreateRadialGlow(WpfColor.FromArgb(0x26, 0xF4, 0x8F, 0xB1));
+        private static readonly SolidColorBrush LightFauxWindowFill = Freeze(WpfColor.FromArgb(0xB3, 0xFF, 0xFF, 0xFF));
+        private static readonly WpfPen LightFauxWindowBorder = FreezePen(WpfColor.FromArgb(0x1A, 0x0A, 0x0C, 0x12), 1.0);
+        private static readonly SolidColorBrush LightFauxDotBrush = Freeze(WpfColor.FromArgb(0x45, 0x3C, 0x41, 0x50));
+
+        // Taskbar brushes
+        private static readonly SolidColorBrush DarkTaskbarBrush = Freeze(WpfColor.FromArgb(0xD6, 0x0E, 0x0E, 0x13));
+        private static readonly SolidColorBrush DarkTaskbarDotBrush = Freeze(WpfColor.FromArgb(0x45, 0xFF, 0xFF, 0xFF));
+        private static readonly SolidColorBrush LightTaskbarBrush = Freeze(WpfColor.FromArgb(0xE6, 0xEE, 0xF2, 0xF6));
+        private static readonly SolidColorBrush LightTaskbarDotBrush = Freeze(WpfColor.FromArgb(0x52, 0x14, 0x16, 0x1C));
+
+        // Island optical brushes (Dark #141418 vs Light #F6F8FC / #EDEFF3)
+        private static readonly SolidColorBrush CoverGradBrush = Freeze(WpfColor.FromRgb(0x2B, 0x5D, 0x87));
         private static readonly SolidColorBrush CoverInnerBrush = Freeze(WpfColor.FromRgb(0x7D, 0xD3, 0xFC));
-        private static readonly SolidColorBrush UnsungWordBrush = Freeze(WpfColor.FromArgb(0x75, 0xF2, 0xF2, 0xF5));
-        private static readonly SolidColorBrush WordScrimBrush = Freeze(WpfColor.FromArgb(0x78, 0x05, 0x05, 0x08));
-        private static readonly WpfPen GhostEvadeOutlinePen = CreateDashedPen(WpfColor.FromArgb(0x36, 0xFF, 0xFF, 0xFF), 1.0);
-        private static readonly WpfPen UnlockedDashPen = CreateDashedPen(WpfColor.FromArgb(0x98, 0x7D, 0xD3, 0xFC), 1.0);
-        private static readonly WpfPen SnapGuidePen = CreateDashedPen(WpfColor.FromArgb(0x66, 0x7D, 0xD3, 0xFC), 1.0);
-        private static readonly SolidColorBrush SolidOpaqueIslandBrush = Freeze(WpfColor.FromRgb(0x10, 0x10, 0x14));
-        private static readonly RadialGradientBrush FloatingShadowBrush = CreateFloatingShadow();
+
+        private static readonly SolidColorBrush DarkFrostBrush = Freeze(WpfColor.FromArgb(0x20, 0xD8, 0xE8, 0xFF));
+        private static readonly SolidColorBrush DarkSolidIslandBrush = Freeze(WpfColor.FromRgb(0x14, 0x14, 0x18));
+        private static readonly SolidColorBrush DarkSungWordBrush = Freeze(WpfColor.FromRgb(0xF2, 0xF2, 0xF5));
+        private static readonly SolidColorBrush DarkUnsungWordBrush = Freeze(WpfColor.FromArgb(0x78, 0xF2, 0xF2, 0xF5));
+        private static readonly SolidColorBrush DarkWordScrimBrush = Freeze(WpfColor.FromArgb(0x6C, 0x05, 0x05, 0x08));
+        private static readonly SolidColorBrush DarkSpectrumAccentBrush = Freeze(WpfColor.FromRgb(0x7D, 0xD3, 0xFC));
+        private static readonly SolidColorBrush DarkSpectrumNeutralBrush = Freeze(WpfColor.FromArgb(0xD9, 0xE4, 0xE6, 0xEC));
+
+        private static readonly SolidColorBrush LightFrostBrush = Freeze(WpfColor.FromArgb(0x44, 0xFF, 0xFF, 0xFF));
+        private static readonly SolidColorBrush LightSolidIslandBrush = Freeze(WpfColor.FromRgb(0xED, 0xEF, 0xF3));
+        private static readonly SolidColorBrush LightSungWordBrush = Freeze(WpfColor.FromRgb(0x14, 0x16, 0x1C));
+        private static readonly SolidColorBrush LightUnsungWordBrush = Freeze(WpfColor.FromArgb(0x73, 0x14, 0x16, 0x1C));
+        private static readonly SolidColorBrush LightWordScrimBrush = Freeze(WpfColor.FromArgb(0x78, 0xFF, 0xFF, 0xFF));
+        private static readonly SolidColorBrush LightSpectrumAccentBrush = Freeze(WpfColor.FromRgb(0x0B, 0x7F, 0xC7));
+        private static readonly SolidColorBrush LightSpectrumNeutralBrush = Freeze(WpfColor.FromArgb(0xCC, 0x2A, 0x2E, 0x38));
+        private static readonly WpfPen LightContactHairlinePen = FreezePen(WpfColor.FromArgb(0x24, 0x14, 0x16, 0x1C), 1.0);
+
+        private static readonly WpfPen DarkGhostEvadePen = CreateDashedPen(WpfColor.FromArgb(0x38, 0xFF, 0xFF, 0xFF), 1.0);
+        private static readonly WpfPen LightGhostEvadePen = CreateDashedPen(WpfColor.FromArgb(0x36, 0x14, 0x16, 0x1C), 1.0);
+        private static readonly WpfPen DarkSnapGuidePen = CreateDashedPen(WpfColor.FromArgb(0x70, 0x7D, 0xD3, 0xFC), 1.0);
+        private static readonly WpfPen LightSnapGuidePen = CreateDashedPen(WpfColor.FromArgb(0x78, 0x0B, 0x7F, 0xC7), 1.0);
+        private static readonly RadialGradientBrush DarkFloatingShadowBrush = CreateFloatingShadow(WpfColor.FromArgb(84, 0, 0, 0));
+        private static readonly RadialGradientBrush LightFloatingShadowBrush = CreateFloatingShadow(WpfColor.FromArgb(44, 20, 24, 40));
 
         private byte _cachedTintAlphaByte = 255;
+        private bool _cachedTintIsLight;
         private SolidColorBrush? _cachedTintBrush;
-        private byte _cachedRimAlphaByte = 0;
+        private byte _cachedRimAlphaByte;
         private WpfPen? _cachedRimPen;
 
         private readonly DispatcherTimer _tickTimer;
@@ -321,7 +361,7 @@ public sealed class MiniStagePreview : Border, IDisposable
 
             _lastTickQpc = Stopwatch.GetTimestamp();
             _tickTimer = new DispatcherTimer(
-                TimeSpan.FromMilliseconds(33), // ~30fps smooth lightweight preview loop
+                TimeSpan.FromMilliseconds(33),
                 DispatcherPriority.Render,
                 OnTick,
                 Dispatcher);
@@ -365,7 +405,6 @@ public sealed class MiniStagePreview : Border, IDisposable
 
             if (dockFlipped && next.DockMode != IslandDockMode.Floating && prevDockMode != IslandDockMode.Floating)
             {
-                // Snap X cleanly when switching between Top and Bottom bezels
                 ComputeTargetIslandMetrics(next, out double tx, out _, out _, out _, out _, out _);
                 _curX = tx;
             }
@@ -442,7 +481,7 @@ public sealed class MiniStagePreview : Border, IDisposable
                     DemoFinished?.Invoke();
                 }
             }
-            else if (_state.EvadeActive)
+            else if (_state.EvadeActive && _state.DockMode != IslandDockMode.Floating)
             {
                 if (_pointerEvading)
                 {
@@ -500,9 +539,10 @@ public sealed class MiniStagePreview : Border, IDisposable
             Rect islandBounds = new(_curX, _curY, _curW, _curH);
             Rect hitZone = Rect.Inflate(islandBounds, 5.0, 5.0);
 
-            if (_state.DockMode == IslandDockMode.Floating && !_state.FloatingLocked)
+            // In Floating mode, the miniature pill is ALWAYS directly draggable on the 320x180 stage!
+            if (_state.DockMode == IslandDockMode.Floating)
             {
-                Cursor = islandBounds.Contains(pt) ? WpfCursors.SizeAll : WpfCursors.Arrow;
+                Cursor = hitZone.Contains(pt) ? WpfCursors.SizeAll : WpfCursors.Arrow;
                 _pointerEvading = false;
                 return;
             }
@@ -541,18 +581,24 @@ public sealed class MiniStagePreview : Border, IDisposable
         protected override void OnMouseLeftButtonDown(WpfMouseButtonEventArgs e)
         {
             base.OnMouseLeftButtonDown(e);
-            if (_state.DockMode != IslandDockMode.Floating || _state.FloatingLocked)
+            if (_state.DockMode != IslandDockMode.Floating)
             {
                 return;
             }
 
             WpfPoint pt = e.GetPosition(this);
             Rect islandBounds = new(_curX, _curY, _curW, _curH);
-            if (!Rect.Inflate(islandBounds, 4.0, 4.0).Contains(pt))
+            if (!Rect.Inflate(islandBounds, 5.0, 5.0).Contains(pt))
             {
                 return;
             }
 
+            if (_demoPlaying)
+            {
+                _demoPlaying = false;
+                DemoFinished?.Invoke();
+            }
+            _evadeProgress = 0.0;
             _isDragging = true;
             _dragGrabOffset = new WpfPoint(pt.X - _curX, pt.Y - _curY);
             _lastDragEmitQpc = Stopwatch.GetTimestamp();
@@ -668,28 +714,31 @@ public sealed class MiniStagePreview : Border, IDisposable
             dc.PushClip(screenClip);
             try
             {
-                // 1. Ambient aurora wallpaper
-                dc.DrawRectangle(WinShunStudioTokens.StageWallpaperBrush, null, screenRect);
-                dc.DrawEllipse(WinShunStudioTokens.StageGlowCyanBrush, null, new WpfPoint(85, 55), 115, 85);
-                dc.DrawEllipse(WinShunStudioTokens.StageGlowVioletBrush, null, new WpfPoint(245, 130), 120, 88);
+                bool lightDesktop = _state.IsLightDesktop;
+
+                // 1. Ambient wallpaper (Light #DCE8F7->#EEF1F8->#F3E9F4 vs Dark #161C2B->#12141D->#1A1525)
+                dc.DrawRectangle(lightDesktop ? LightWallpaperBrush : DarkWallpaperBrush, null, screenRect);
+                dc.DrawEllipse(lightDesktop ? LightGlowSkyBrush : DarkGlowCyanBrush, null, new WpfPoint(85, 55), 115, 85);
+                dc.DrawEllipse(lightDesktop ? LightGlowRoseBrush : DarkGlowVioletBrush, null, new WpfPoint(245, 130), 120, 88);
 
                 // 2. Stylized desktop windows
-                DrawFauxDesktopWindow(dc, new Rect(22, 24, 130, 82));
-                DrawFauxDesktopWindow(dc, new Rect(174, 50, 114, 70));
+                DrawFauxDesktopWindow(dc, new Rect(22, 24, 130, 82), lightDesktop);
+                DrawFauxDesktopWindow(dc, new Rect(174, 50, 114, 70), lightDesktop);
 
                 // 3. Taskbar cue on detected edge
                 DrawTaskbarCue(dc);
 
-                // 4. Center snap guides while dragging unlocked floating pill
+                // 4. Center snap guides while dragging floating pill
                 if (_isDragging)
                 {
+                    WpfPen snapPen = lightDesktop ? LightSnapGuidePen : DarkSnapGuidePen;
                     if (_snapGuideX)
                     {
-                        dc.DrawLine(SnapGuidePen, new WpfPoint(160, 0), new WpfPoint(160, 180));
+                        dc.DrawLine(snapPen, new WpfPoint(160, 0), new WpfPoint(160, 180));
                     }
                     if (_snapGuideY)
                     {
-                        dc.DrawLine(SnapGuidePen, new WpfPoint(0, 90), new WpfPoint(320, 90));
+                        dc.DrawLine(snapPen, new WpfPoint(0, 90), new WpfPoint(320, 90));
                     }
                 }
 
@@ -698,7 +747,7 @@ public sealed class MiniStagePreview : Border, IDisposable
                 if (_evadeProgress > 0.15)
                 {
                     StreamGeometry ghostGeom = StudioRender.CreateTopOrBottomTabGeometry(restRect, _curTopR, _curBottomR);
-                    dc.DrawGeometry(null, GhostEvadeOutlinePen, ghostGeom);
+                    dc.DrawGeometry(null, lightDesktop ? LightGhostEvadePen : DarkGhostEvadePen, ghostGeom);
                 }
 
                 // 6. Compute animated evade transform (SlideIntoBezel vs OpticalDissolve)
@@ -733,6 +782,7 @@ public sealed class MiniStagePreview : Border, IDisposable
 
         private void DrawMiniatureIsland(DrawingContext dc, Rect rect)
         {
+            bool lightIsland = _state.IsLightIsland;
             double u = _state.ScalePercent / 100.0;
             StreamGeometry geom = StudioRender.CreateTopOrBottomTabGeometry(rect, _curTopR, _curBottomR);
 
@@ -740,11 +790,11 @@ public sealed class MiniStagePreview : Border, IDisposable
             if (_state.DockMode == IslandDockMode.Floating)
             {
                 dc.DrawEllipse(
-                    FloatingShadowBrush,
+                    lightIsland ? LightFloatingShadowBrush : DarkFloatingShadowBrush,
                     null,
-                    new WpfPoint(rect.Left + rect.Width * 0.5, rect.Top + rect.Height * 0.5 + 3.0),
+                    new WpfPoint(rect.Left + rect.Width * 0.5, rect.Top + rect.Height * 0.5 + 2.5),
                     rect.Width * 0.52,
-                    rect.Height * 0.65);
+                    rect.Height * 0.62);
             }
 
             // 1px Bezel reflection line for docked MicroGapPill
@@ -761,33 +811,49 @@ public sealed class MiniStagePreview : Border, IDisposable
                     new WpfPoint(lineX + lineW, lineY));
             }
 
-            // Glass backdrop blur frost + tint alpha (#61 optical clarity rule: ONLY surface changes!)
+            // Glass backdrop blur frost + tint alpha
             double tintAlpha = Math.Clamp(_state.GlassOpacityPercent / 100.0, 0.0, 1.0);
             if (tintAlpha >= 0.98)
             {
-                dc.DrawGeometry(SolidOpaqueIslandBrush, null, geom);
+                dc.DrawGeometry(lightIsland ? LightSolidIslandBrush : DarkSolidIslandBrush, null, geom);
             }
             else
             {
                 if (_state.GlassBlurEnabled)
                 {
-                    dc.DrawGeometry(WinShunStudioTokens.StageFrostBrush, null, geom);
+                    dc.DrawGeometry(lightIsland ? LightFrostBrush : DarkFrostBrush, null, geom);
                 }
 
                 if (tintAlpha > 0.005)
                 {
                     byte a = (byte)Math.Clamp((int)Math.Round(tintAlpha * 255.0), 0, 255);
-                    if (_cachedTintBrush is null || _cachedTintAlphaByte != a)
+                    if (_cachedTintBrush is null || _cachedTintAlphaByte != a || _cachedTintIsLight != lightIsland)
                     {
                         _cachedTintAlphaByte = a;
-                        _cachedTintBrush = Freeze(WpfColor.FromArgb(a, 0x16, 0x16, 0x1A));
+                        _cachedTintIsLight = lightIsland;
+                        _cachedTintBrush = lightIsland
+                            ? Freeze(WpfColor.FromArgb(a, 0xF6, 0xF8, 0xFC))
+                            : Freeze(WpfColor.FromArgb(a, 0x14, 0x14, 0x18));
                     }
                     dc.DrawGeometry(_cachedTintBrush, null, geom);
                 }
             }
 
-            // Crisp hairline rim (scaled gracefully with glass presence)
-            byte rimAlpha = (byte)Math.Clamp((int)Math.Round(26 + tintAlpha * 24 + (_state.GlassBlurEnabled ? 18 : 0)), 22, 72);
+            // Exterior contact hairline in Light mode so light frost glass stands out over bright white windows
+            if (lightIsland && (_state.GlassBlurEnabled || tintAlpha > 0.05))
+            {
+                Rect outerContact = Rect.Inflate(rect, 0.5, 0.5);
+                StreamGeometry contactGeom = StudioRender.CreateTopOrBottomTabGeometry(
+                    outerContact,
+                    _curTopR > 0 ? _curTopR + 0.5 : 0.0,
+                    _curBottomR > 0 ? _curBottomR + 0.5 : 0.0);
+                dc.DrawGeometry(null, LightContactHairlinePen, contactGeom);
+            }
+
+            // Crisp solid glass specular hairline rim (never dashed in v0.3.0!)
+            byte rimAlpha = lightIsland
+                ? (byte)Math.Clamp((int)Math.Round(160 + tintAlpha * 45), 140, 218)
+                : (byte)Math.Clamp((int)Math.Round(42 + tintAlpha * 24 + (_state.GlassBlurEnabled ? 18 : 0)), 34, 84);
             if (_cachedRimPen is null || _cachedRimAlphaByte != rimAlpha)
             {
                 _cachedRimAlphaByte = rimAlpha;
@@ -795,23 +861,7 @@ public sealed class MiniStagePreview : Border, IDisposable
             }
             dc.DrawGeometry(null, _cachedRimPen, geom);
 
-            // Unlocked draggable cue vs Locked badge in Floating mode
-            if (_state.DockMode == IslandDockMode.Floating)
-            {
-                if (!_state.FloatingLocked)
-                {
-                    Rect halo = Rect.Inflate(rect, 2.5, 2.5);
-                    dc.DrawRoundedRectangle(null, UnlockedDashPen, halo, halo.Height * 0.5, halo.Height * 0.5);
-                }
-                else
-                {
-                    WpfPoint badgeCenter = new(rect.Right - 2.0, rect.Top + 2.0);
-                    dc.DrawEllipse(WinShunStudioTokens.StageBezelBrush, WinShunStudioTokens.PillActiveBorderPen, badgeCenter, 5.5, 5.5);
-                    dc.DrawEllipse(WinShunStudioTokens.AccentCyanBrush, null, badgeCenter, 2.0, 2.0);
-                }
-            }
-
-            // Foreground content ALWAYS stays 100% opaque & crisp (#61 golden rule!)
+            // Foreground content ALWAYS stays 100% opaque & crisp
             dc.PushClip(geom);
             try
             {
@@ -837,8 +887,8 @@ public sealed class MiniStagePreview : Border, IDisposable
                     double specStart = curRight - totalSpecW;
                     ReadOnlySpan<double> heights = stackalloc double[] { 3.2, 6.4, 4.6, 7.2, 3.8 };
                     System.Windows.Media.Brush specBrush = _state.SpectrumAccent == AccentMode.NeutralGlass
-                        ? WinShunStudioTokens.PrimaryTextBrush
-                        : WinShunStudioTokens.AccentCyanBrush;
+                        ? (lightIsland ? LightSpectrumNeutralBrush : DarkSpectrumNeutralBrush)
+                        : (lightIsland ? LightSpectrumAccentBrush : DarkSpectrumAccentBrush);
 
                     for (int i = 0; i < 5; i++)
                     {
@@ -853,7 +903,12 @@ public sealed class MiniStagePreview : Border, IDisposable
                     curRight = specStart - 3.4 * u;
                 }
 
-                // Center lyric word bars (+ dark glyph scrim so 0% clear mode remains readable!)
+                // Center lyric word bars (+ localized dark micro-scrim or light frost halo)
+                SolidColorBrush sungBrush = lightIsland ? LightSungWordBrush : DarkSungWordBrush;
+                SolidColorBrush unsungBrush = lightIsland ? LightUnsungWordBrush : DarkUnsungWordBrush;
+                SolidColorBrush scrimBrush = lightIsland ? LightWordScrimBrush : DarkWordScrimBrush;
+                bool drawMicroScrim = !(tintAlpha >= 0.98 && _state.GlassBlurEnabled);
+
                 double availW = Math.Max(8.0, curRight - curLeft);
                 double primaryH = 3.4 * u;
                 double primaryY = _state.TwoLines
@@ -890,10 +945,13 @@ public sealed class MiniStagePreview : Border, IDisposable
                         : 0.0;
 
                     Rect wordRect = new(wx, primaryY + floatOffset, ww, primaryH);
-                    Rect scrimRect = Rect.Inflate(wordRect, 0.8, 0.8);
-                    dc.DrawRoundedRectangle(WordScrimBrush, null, scrimRect, primaryH * 0.6, primaryH * 0.6);
+                    if (drawMicroScrim)
+                    {
+                        Rect scrimRect = Rect.Inflate(wordRect, 0.85, 0.85);
+                        dc.DrawRoundedRectangle(scrimBrush, null, scrimRect, primaryH * 0.6, primaryH * 0.6);
+                    }
                     dc.DrawRoundedRectangle(
-                        sung ? WinShunStudioTokens.PrimaryTextBrush : UnsungWordBrush,
+                        sung ? sungBrush : unsungBrush,
                         null,
                         wordRect,
                         primaryH * 0.5,
@@ -909,8 +967,11 @@ public sealed class MiniStagePreview : Border, IDisposable
                     double secW = Math.Min(availW * 0.68, 68.0 * u);
                     double secX = curLeft + (availW - secW) * 0.5;
                     Rect secRect = new(secX, secY, secW, secH);
-                    dc.DrawRoundedRectangle(WordScrimBrush, null, Rect.Inflate(secRect, 0.6, 0.6), secH * 0.6, secH * 0.6);
-                    dc.DrawRoundedRectangle(UnsungWordBrush, null, secRect, secH * 0.5, secH * 0.5);
+                    if (drawMicroScrim)
+                    {
+                        dc.DrawRoundedRectangle(scrimBrush, null, Rect.Inflate(secRect, 0.65, 0.65), secH * 0.6, secH * 0.6);
+                    }
+                    dc.DrawRoundedRectangle(unsungBrush, null, secRect, secH * 0.5, secH * 0.5);
                 }
             }
             finally
@@ -919,12 +980,18 @@ public sealed class MiniStagePreview : Border, IDisposable
             }
         }
 
-        private static void DrawFauxDesktopWindow(DrawingContext dc, Rect r)
+        private static void DrawFauxDesktopWindow(DrawingContext dc, Rect r, bool lightDesktop)
         {
-            dc.DrawRoundedRectangle(FauxWindowFill, FauxWindowBorder, r, 5.0, 5.0);
+            dc.DrawRoundedRectangle(
+                lightDesktop ? LightFauxWindowFill : DarkFauxWindowFill,
+                lightDesktop ? LightFauxWindowBorder : DarkFauxWindowBorder,
+                r,
+                5.0,
+                5.0);
+            SolidColorBrush dotBrush = lightDesktop ? LightFauxDotBrush : DarkFauxDotBrush;
             for (int i = 0; i < 3; i++)
             {
-                dc.DrawEllipse(FauxDotBrush, null, new WpfPoint(r.Left + 9 + i * 6.5, r.Top + 8), 1.6, 1.6);
+                dc.DrawEllipse(dotBrush, null, new WpfPoint(r.Left + 9 + i * 6.5, r.Top + 8), 1.6, 1.6);
             }
         }
 
@@ -943,14 +1010,16 @@ public sealed class MiniStagePreview : Border, IDisposable
                 StageTaskbarEdge.Right => new Rect(MiniStageMath.ScreenWidthDip - t, 0, t, MiniStageMath.ScreenHeightDip),
                 _ => new Rect(0, MiniStageMath.ScreenHeightDip - t, MiniStageMath.ScreenWidthDip, t)
             };
-            dc.DrawRectangle(WinShunStudioTokens.StageTaskbarBrush, null, tbRect);
+            bool lightTb = _state.IsLightTaskbar;
+            dc.DrawRectangle(lightTb ? LightTaskbarBrush : DarkTaskbarBrush, null, tbRect);
 
             if (_state.TaskbarEdge is StageTaskbarEdge.Bottom or StageTaskbarEdge.Top)
             {
                 double cy = tbRect.Top + tbRect.Height * 0.5;
+                SolidColorBrush dotBrush = lightTb ? LightTaskbarDotBrush : DarkTaskbarDotBrush;
                 for (int i = -2; i <= 2; i++)
                 {
-                    dc.DrawRoundedRectangle(TaskbarDotBrush, null, new Rect(160 + i * 7.5 - 1.75, cy - 1.75, 3.5, 3.5), 1.0, 1.0);
+                    dc.DrawRoundedRectangle(dotBrush, null, new Rect(160 + i * 7.5 - 1.75, cy - 1.75, 3.5, 3.5), 1.0, 1.0);
                 }
             }
         }
@@ -979,7 +1048,36 @@ public sealed class MiniStagePreview : Border, IDisposable
             return p;
         }
 
-        private static RadialGradientBrush CreateFloatingShadow()
+        private static LinearGradientBrush CreateWallpaper(WpfColor c0, WpfColor c1, WpfColor c2)
+        {
+            var brush = new LinearGradientBrush
+            {
+                StartPoint = new WpfPoint(0, 0),
+                EndPoint = new WpfPoint(1, 1)
+            };
+            brush.GradientStops.Add(new GradientStop(c0, 0.0));
+            brush.GradientStops.Add(new GradientStop(c1, 0.55));
+            brush.GradientStops.Add(new GradientStop(c2, 1.0));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static RadialGradientBrush CreateRadialGlow(WpfColor center)
+        {
+            var brush = new RadialGradientBrush
+            {
+                Center = new WpfPoint(0.5, 0.5),
+                GradientOrigin = new WpfPoint(0.5, 0.5),
+                RadiusX = 0.5,
+                RadiusY = 0.5
+            };
+            brush.GradientStops.Add(new GradientStop(center, 0.0));
+            brush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, center.R, center.G, center.B), 1.0));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static RadialGradientBrush CreateFloatingShadow(WpfColor center)
         {
             var b = new RadialGradientBrush
             {
@@ -988,8 +1086,8 @@ public sealed class MiniStagePreview : Border, IDisposable
                 RadiusX = 0.5,
                 RadiusY = 0.5
             };
-            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(90, 0, 0, 0), 0.0));
-            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 0, 0, 0), 1.0));
+            b.GradientStops.Add(new GradientStop(center, 0.0));
+            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, center.R, center.G, center.B), 1.0));
             b.Freeze();
             return b;
         }

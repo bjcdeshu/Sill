@@ -157,22 +157,39 @@ public sealed class SettingsStudioV020Tests
 
         Assert.Equal(GlassShape.MicroGapPill, MiniStageMath.ResolveEffectiveShape(floatingUnlocked));
         Assert.Equal(VanishStyle.OpticalDissolve, MiniStageMath.ResolveEffectiveVanish(floatingUnlocked));
-        Assert.False(MiniStageMath.IsHoverEvadeActive(floatingUnlocked, beh));
-        Assert.True(MiniStageMath.IsHoverEvadeActive(floatingUnlocked with { FloatingLocked = true }, beh));
+        Assert.True(MiniStageMath.IsHoverEvadeActive(floatingUnlocked, beh));
+        Assert.False(MiniStageMath.IsHoverEvadeActive(floatingUnlocked, beh with { HoverHide = false }));
     }
 
     [Fact]
-    public void AllStaticBrushesPensAndGeometries_AreFrozenForMultiStaSafety()
+    public async Task StudioPalette_FallbackIsFrozenAndMultiStaLiveApplyThemeMutatesSafely()
     {
-        foreach (FieldInfo f in typeof(WinShunStudioTokens).GetFields(BindingFlags.Public | BindingFlags.Static))
+        // 1. On an uninitialized background thread, StudioPalette.Current returns a strictly frozen fallback snapshot
+        Exception? bgErr = null;
+        var bgThread = new Thread(() =>
         {
-            if (typeof(Freezable).IsAssignableFrom(f.FieldType))
+            try
             {
-                var freezable = (Freezable?)f.GetValue(null);
-                Assert.NotNull(freezable);
-                Assert.True(freezable!.IsFrozen, $"WinShunStudioTokens.{f.Name} must be frozen.");
+                Assert.False(StudioPalette.HasCurrentThreadPalette);
+                Assert.True(StudioPalette.Current.IsFrozen);
+                foreach (PropertyInfo p in typeof(WinShunStudioTokens).GetProperties(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (typeof(Freezable).IsAssignableFrom(p.PropertyType))
+                    {
+                        var freezable = (Freezable?)p.GetValue(null);
+                        Assert.NotNull(freezable);
+                        Assert.True(freezable!.IsFrozen, $"Fallback WinShunStudioTokens.{p.Name} must be frozen on uninitialized threads.");
+                    }
+                }
             }
-        }
+            catch (Exception ex)
+            {
+                bgErr = ex;
+            }
+        });
+        bgThread.Start();
+        Assert.True(bgThread.Join(TimeSpan.FromSeconds(5)));
+        Assert.Null(bgErr);
 
         foreach (FieldInfo f in typeof(StudioIcons).GetFields(BindingFlags.Public | BindingFlags.Static))
         {
@@ -182,6 +199,70 @@ public sealed class SettingsStudioV020Tests
                 Assert.NotNull(freezable);
                 Assert.True(freezable!.IsFrozen, $"StudioIcons.{f.Name} must be frozen.");
             }
+        }
+
+        // 2. Reopen SettingsStudioWindow across two distinct STA threads and flip Dark <-> Light live on all 6 pages!
+        var deps = new StubCoordinatorDeps();
+        using var coordinator = new SceneCoordinator(deps, deps, deps, @"C:\Temp\SillPaletteLiveThemeTest", new NoOpStartupRegistrationService());
+        await coordinator.StartAsync();
+
+        var backend = new StubHotkeyBackend();
+        using var hotkeyManager = new GlobalHotkeyManager(backend, reclaimInterval: Timeout.InfiniteTimeSpan);
+        hotkeyManager.ApplyBindings(coordinator.CurrentScene.Settings.Hotkeys);
+
+        for (int staRun = 0; staRun < 2; staRun++)
+        {
+            Exception? staErr = null;
+            var sta = new Thread(() =>
+            {
+                try
+                {
+                    var dispatcher = Dispatcher.CurrentDispatcher;
+                    SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+
+                    var window = new SettingsStudioWindow(coordinator, hotkeyManager, StudioInitialTab.Appearance);
+                    foreach (StudioInitialTab tab in Enum.GetValues<StudioInitialTab>())
+                    {
+                        window.SelectTab(tab);
+                    }
+
+                    // Ensure per-STA palette brushes and pens were NEVER frozen by ControlTemplate sealing or Pen creation
+                    Assert.False(StudioPalette.Current.IsFrozen);
+                    Assert.False(WinShunStudioTokens.WindowBackgroundBrush.IsFrozen);
+                    Assert.False(WinShunStudioTokens.PopupSurfaceBrush.IsFrozen);
+                    Assert.False(WinShunStudioTokens.FocusRingPen.IsFrozen);
+                    Assert.False(WinShunStudioTokens.PillActiveBorderPen.IsFrozen);
+
+                    // Live switch Dark -> Light -> Dark -> Light
+                    window.ApplyTheme(isLight: true);
+                    Assert.True(window.IsLightTheme);
+                    Assert.Equal(StudioPaletteColors.Light.WindowBackground, WinShunStudioTokens.WindowBackgroundBrush.Color);
+                    Assert.Equal(StudioPaletteColors.Light.CardSurface, WinShunStudioTokens.CardSurfaceBrush.Color);
+                    Assert.Equal(StudioPaletteColors.Light.PrimaryText, WinShunStudioTokens.PrimaryTextBrush.Color);
+                    Assert.Equal(StudioPaletteColors.Light.Accent, WinShunStudioTokens.AccentCyanBrush.Color);
+
+                    window.ApplyTheme(isLight: false);
+                    Assert.False(window.IsLightTheme);
+                    Assert.Equal(StudioPaletteColors.Dark.WindowBackground, WinShunStudioTokens.WindowBackgroundBrush.Color);
+                    Assert.Equal(StudioPaletteColors.Dark.CardSurface, WinShunStudioTokens.CardSurfaceBrush.Color);
+                    Assert.Equal(StudioPaletteColors.Dark.PrimaryText, WinShunStudioTokens.PrimaryTextBrush.Color);
+                    Assert.Equal(StudioPaletteColors.Dark.Accent, WinShunStudioTokens.AccentCyanBrush.Color);
+
+                    window.ApplyTheme(isLight: true);
+                    Assert.True(window.IsLightTheme);
+
+                    window.DisposeBindings();
+                    dispatcher.InvokeShutdown();
+                }
+                catch (Exception ex)
+                {
+                    staErr = ex;
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            Assert.True(sta.Join(TimeSpan.FromSeconds(10)));
+            Assert.Null(staErr);
         }
     }
 
