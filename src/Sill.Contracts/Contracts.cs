@@ -26,6 +26,26 @@ public enum IslandDockMode
     Floating = 2
 }
 
+/// <summary>
+/// Unified application &amp; island theme mode ("跟随系统" / "浅色" / "深色").
+/// </summary>
+public enum ThemeMode
+{
+    System = 0,
+    Light = 1,
+    Dark = 2
+}
+
+/// <summary>
+/// Identifies which UI surface is resolving its effective Light/Dark theme under <see cref="ThemeMode.System"/>.
+/// </summary>
+public enum ThemeSurface
+{
+    Island = 0,
+    Studio = 1,
+    Flyout = 2
+}
+
 public enum VanishStyle
 {
     SlideIntoBezel = 0,
@@ -285,7 +305,9 @@ public sealed record EnvironmentSnapshot(
     bool IsTargetFullscreen,
     bool IsDisplayOn,
     bool IsSessionLocked,
-    bool TransparencyEffectsAllowed)
+    bool TransparencyEffectsAllowed,
+    bool AppsUseLightTheme = false,
+    bool SystemUsesLightTheme = false)
 {
     public static EnvironmentSnapshot Default { get; } = new(
         0,
@@ -333,6 +355,104 @@ public sealed record LyricsResolveResult(
     LyricDocument? Document,
     string? DiagnosticStatus);
 
+public readonly record struct IslandTextColors(
+    uint SungArgb,
+    uint UnsungArgb,
+    uint SecondaryArgb);
+
+public static class SillPalette
+{
+    public const uint DarkGlassRgb = 0x141418;
+    public const uint LightGlassRgb = 0xF6F8FC;
+    public const uint LightSolidRgb = 0xEDEFF3;          // >= 98% solid light island, WOLED peak <= 0xF5
+    public const uint LegacyGlassRgb = 0x16161A;         // v0.1/v0.2 default == auto sentinel
+    public const uint LegacyAdaptiveGlassRgb = 0x18181C;
+
+    public const uint DarkSungTextArgb = 0xFFF2F2F5;
+    public const uint DarkUnsungTextArgb = 0x94F2F2F5;
+    public const uint DarkSecondaryTextArgb = 0xFFC5C5C5;
+    public const uint LightSungTextArgb = 0xFF14161C;
+    public const uint LightUnsungTextArgb = 0x9414161C;
+    public const uint LightSecondaryTextArgb = 0xFF3C4150;
+    public const uint LegacyUnsungTextArgb = 0x73F2F2F5;
+
+    public const uint DarkAccentArgb = 0xFF7DD3FC;
+    public const uint LightAccentArgb = 0xFF0B7FC7;
+}
+
+public static class SillTheme
+{
+    public static bool IsLight(
+        ThemeMode mode,
+        bool appsUseLightTheme,
+        bool systemUsesLightTheme,
+        ThemeSurface surface = ThemeSurface.Island) => mode switch
+    {
+        ThemeMode.Light => true,
+        ThemeMode.Dark => false,
+        _ => surface == ThemeSurface.Flyout ? systemUsesLightTheme : appsUseLightTheme
+    };
+
+    public static bool IsLight(
+        AppearanceSettings appearance,
+        EnvironmentSnapshot environment,
+        ThemeSurface surface = ThemeSurface.Island) =>
+        IsLight(appearance.Theme, environment.AppsUseLightTheme, environment.SystemUsesLightTheme, surface);
+
+    public static bool IsAutoGlassRgb(uint argb)
+    {
+        uint rgb = argb & 0x00FFFFFFu;
+        return argb == 0u
+            || rgb is SillPalette.LegacyGlassRgb
+                or SillPalette.LegacyAdaptiveGlassRgb
+                or SillPalette.DarkGlassRgb
+                or SillPalette.LightGlassRgb
+                or SillPalette.LightSolidRgb;
+    }
+
+    /// <summary>
+    /// Preserves the stored glass alpha while mapping default/auto RGB sentinels to the resolved Light or Dark glass RGB.
+    /// Custom user RGB values pass through verbatim.
+    /// </summary>
+    public static uint ResolveGlassTintArgb(AppearanceSettings appearance, bool isLight)
+    {
+        uint raw = appearance.GlassTintArgb;
+        uint alpha = raw >> 24;
+        uint rgb = raw & 0x00FFFFFFu;
+        if (IsAutoGlassRgb(raw))
+        {
+            rgb = isLight
+                ? (alpha >= 250 ? SillPalette.LightSolidRgb : SillPalette.LightGlassRgb)
+                : SillPalette.DarkGlassRgb;
+        }
+        return (alpha << 24) | rgb;
+    }
+
+    public static IslandTextColors ResolveIslandTextColors(AppearanceSettings appearance, bool isLight) => new(
+        SungArgb: AutoText(appearance.PrimaryTextArgb, SillPalette.DarkSungTextArgb, SillPalette.LightSungTextArgb, SillPalette.DarkSungTextArgb, isLight),
+        UnsungArgb: AutoText(appearance.UnsungTextArgb, SillPalette.DarkUnsungTextArgb, SillPalette.LightUnsungTextArgb, SillPalette.LegacyUnsungTextArgb, isLight),
+        SecondaryArgb: AutoText(appearance.SecondaryTextArgb, SillPalette.DarkSecondaryTextArgb, SillPalette.LightSecondaryTextArgb, SillPalette.DarkSecondaryTextArgb, isLight));
+
+    public static int GlassOpacityPercent(uint argb) =>
+        Math.Clamp((int)Math.Round(((argb >> 24) & 0xFFu) * 100.0 / 255.0), 0, 100);
+
+    public static uint WithGlassOpacityPercent(uint argb, int percent)
+    {
+        uint alpha = (uint)Math.Clamp((int)Math.Round(Math.Clamp(percent, 0, 100) * 255.0 / 100.0), 0, 255);
+        uint rgb = argb == 0u ? SillPalette.LegacyGlassRgb : (argb & 0x00FFFFFFu);
+        if (alpha == 0u && rgb == 0u)
+        {
+            rgb = SillPalette.LegacyGlassRgb;
+        }
+        return (alpha << 24) | rgb;
+    }
+
+    private static uint AutoText(uint value, uint dark, uint light, uint legacy, bool isLight) =>
+        value == dark || value == light || value == legacy
+            ? (isLight ? light : dark)
+            : value;
+}
+
 public sealed record AppearanceSettings(
     GlassShape Shape = GlassShape.FlushBottomTab,
     VanishStyle Vanish = VanishStyle.SlideIntoBezel,
@@ -366,10 +486,14 @@ public sealed record AppearanceSettings(
     double? FloatingNormalizedY = null,
     bool FloatingLocked = false,
     string? FloatingMonitorId = null,
-    bool GlassBlurEnabled = true)
+    bool GlassBlurEnabled = true,
+    ThemeMode Theme = ThemeMode.System)
 {
     public const double DefaultFloatingNormalizedX = 0.5;
     public const double DefaultFloatingNormalizedY = 0.85;
+    public const uint LegacyDefaultGlassTintArgb = 0x8A16161A;
+    public const int DefaultGlassOpacityPercent = 35;
+    public const uint DefaultGlassTintArgb = 0x5916161A;
 }
 
 public sealed record BehaviorSettings(
@@ -484,7 +608,8 @@ public sealed record UserState(
     IReadOnlyDictionary<string, TrackPreference> TrackOverrides,
     IReadOnlyList<string> AppliedImportFingerprints)
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
+    public const int SchemaVersionV030 = CurrentSchemaVersion;
 
     public static UserState CreateDefault() => new(
         SchemaVersion: CurrentSchemaVersion,

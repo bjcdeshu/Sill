@@ -551,7 +551,7 @@ public sealed class SettingsStudioV020Tests
         using var coordinator = new SceneCoordinator(deps, deps, deps, @"C:\Temp\SillDualAuditV020", new NoOpStartupRegistrationService());
         await coordinator.StartAsync();
 
-        Assert.Equal(2, deps.Stored.SchemaVersion);
+        Assert.Equal(UserState.CurrentSchemaVersion, deps.Stored.SchemaVersion);
         Assert.Equal(100, coordinator.CurrentScene.Settings.Appearance.ScalePercent);
         Assert.Equal(100, deps.Stored.Settings.Appearance.ScalePercent);
 

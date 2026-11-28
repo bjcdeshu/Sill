@@ -23,6 +23,7 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
     private const uint WM_POWERBROADCAST = 0x0218;
     private const uint WM_WTSSESSION_CHANGE = 0x02B1;
     private const uint WM_DPICHANGED = 0x02E0;
+    private const uint WM_THEMECHANGED = 0x031A;
     private const uint WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
     private const uint WM_APP_REEVALUATE = 0x8001;
     private const uint WM_APP_SHUTDOWN = 0x8002;
@@ -50,6 +51,7 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
     private const uint MONITORINFOF_PRIMARY = 1;
     private const int MDT_EFFECTIVE_DPI = 0;
     private const nuint COALESCE_TIMER_ID = 1;
+    private const nuint THEME_RECHECK_TIMER_ID = 2;
 
     private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
 
@@ -299,6 +301,7 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
         {
             case WM_APP_SHUTDOWN:
                 KillTimer(hwnd, COALESCE_TIMER_ID);
+                KillTimer(hwnd, THEME_RECHECK_TIMER_ID);
                 PostQuitMessage(0);
                 return 0;
 
@@ -307,17 +310,31 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
                 return 0;
 
             case WM_TIMER:
-                if ((nuint)wParam == COALESCE_TIMER_ID)
+            {
+                nuint timerId = (nuint)wParam;
+                if (timerId is COALESCE_TIMER_ID or THEME_RECHECK_TIMER_ID)
                 {
-                    KillTimer(hwnd, COALESCE_TIMER_ID);
+                    KillTimer(hwnd, timerId);
                     RefreshSnapshotInternal(emitEvent: true);
                     return 0;
                 }
                 break;
+            }
+
+            case WM_SETTINGCHANGE:
+            {
+                if (lParam != 0 && IsThemeSettingChange(Marshal.PtrToStringUni(lParam)))
+                {
+                    // Schedule a short follow-up poll so late Personalize registry flushes are never missed
+                    SetTimer(hwnd, THEME_RECHECK_TIMER_ID, 250, 0);
+                }
+                RefreshSnapshotInternal(emitEvent: true);
+                break;
+            }
 
             case WM_DISPLAYCHANGE:
             case WM_DPICHANGED:
-            case WM_SETTINGCHANGE:
+            case WM_THEMECHANGED:
             case WM_DWMCOLORIZATIONCOLORCHANGED:
                 RefreshSnapshotInternal(emitEvent: true);
                 break;
@@ -381,7 +398,7 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
             ? fgObs.ProcessName
             : (!string.IsNullOrWhiteSpace(fgObs.ClassName) ? fgObs.ClassName : null);
 
-        bool transparencyAllowed = QueryTransparencyEffectsAllowed();
+        PersonalizeFlags personalize = QueryPersonalizeFlags();
 
         Action<EnvironmentSnapshot>? handler = null;
         EnvironmentSnapshot? published = null;
@@ -396,7 +413,7 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
                     isFullscreen,
                     _displayOn,
                     _sessionLocked,
-                    transparencyAllowed))
+                    personalize))
             {
                 _revision++;
                 _current = new EnvironmentSnapshot(
@@ -407,7 +424,9 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
                     IsTargetFullscreen: isFullscreen,
                     IsDisplayOn: _displayOn,
                     IsSessionLocked: _sessionLocked,
-                    TransparencyEffectsAllowed: transparencyAllowed);
+                    TransparencyEffectsAllowed: personalize.TransparencyEffectsAllowed,
+                    AppsUseLightTheme: personalize.AppsUseLightTheme,
+                    SystemUsesLightTheme: personalize.SystemUsesLightTheme);
 
                 if (emitEvent)
                 {
@@ -642,22 +661,44 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
         return ShellNotificationState.Unknown;
     }
 
-    private static bool QueryTransparencyEffectsAllowed()
+    internal readonly record struct PersonalizeFlags(
+        bool TransparencyEffectsAllowed,
+        bool AppsUseLightTheme,
+        bool SystemUsesLightTheme);
+
+    internal static PersonalizeFlags ParsePersonalizeFlags(Func<string, object?> readValue)
+    {
+        static bool? ReadBool(object? raw) => raw switch
+        {
+            int i => i != 0,
+            uint u => u != 0u,
+            long l => l != 0L,
+            _ => null
+        };
+
+        return new PersonalizeFlags(
+            TransparencyEffectsAllowed: ReadBool(readValue("EnableTransparency")) ?? true,
+            AppsUseLightTheme: ReadBool(readValue("AppsUseLightTheme")) ?? true,
+            SystemUsesLightTheme: ReadBool(readValue("SystemUsesLightTheme")) ?? false);
+    }
+
+    internal static bool IsThemeSettingChange(string? settingName) =>
+        string.Equals(settingName, "ImmersiveColorSet", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(settingName, "WindowsThemeElement", StringComparison.OrdinalIgnoreCase);
+
+    private static PersonalizeFlags QueryPersonalizeFlags()
     {
         try
         {
-            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", writable: false);
-            if (key?.GetValue("EnableTransparency") is int val)
-            {
-                return val != 0;
-            }
+            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                writable: false);
+            return ParsePersonalizeFlags(name => key?.GetValue(name));
         }
         catch
         {
-            // Default to enabled
+            return new PersonalizeFlags(TransparencyEffectsAllowed: true, AppsUseLightTheme: true, SystemUsesLightTheme: false);
         }
-
-        return true;
     }
 
     private static bool IsSnapshotEquivalent(
@@ -668,12 +709,14 @@ public sealed class Win32EnvironmentWatcher : IEnvironmentWatcher
         bool isFullscreen,
         bool isDisplayOn,
         bool isSessionLocked,
-        bool transparencyAllowed)
+        PersonalizeFlags personalize)
     {
         if (prev.IsTargetFullscreen != isFullscreen ||
             prev.IsDisplayOn != isDisplayOn ||
             prev.IsSessionLocked != isSessionLocked ||
-            prev.TransparencyEffectsAllowed != transparencyAllowed ||
+            prev.TransparencyEffectsAllowed != personalize.TransparencyEffectsAllowed ||
+            prev.AppsUseLightTheme != personalize.AppsUseLightTheme ||
+            prev.SystemUsesLightTheme != personalize.SystemUsesLightTheme ||
             !string.Equals(prev.ForegroundAppId, foregroundAppId, StringComparison.Ordinal) ||
             prev.TargetMonitor != targetMonitor ||
             prev.Monitors.Count != monitors.Count)
