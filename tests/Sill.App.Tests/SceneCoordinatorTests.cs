@@ -711,14 +711,10 @@ public sealed class SceneCoordinatorTests
         Assert.Equal(0.78, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedY);
         Assert.Equal("DISPLAY2", coordinator.CurrentScene.Settings.Appearance.FloatingMonitorId);
 
-        await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ToggleFloatingLock));
-        Assert.False(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
-
         await coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ResetFloatingPosition));
         Assert.Equal(AppearanceSettings.DefaultFloatingNormalizedX, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedX);
         Assert.Equal(AppearanceSettings.DefaultFloatingNormalizedY, coordinator.CurrentScene.Settings.Appearance.FloatingNormalizedY);
         Assert.Null(coordinator.CurrentScene.Settings.Appearance.FloatingMonitorId);
-        Assert.False(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
     }
 
     [Fact]
@@ -728,7 +724,7 @@ public sealed class SceneCoordinatorTests
         var media = new FakeMediaModule();
         var lyrics = new FakeLyricsModule
         {
-            // Simulate v0.2.0 SchemaVersion 2 user with untouched 54% default tint (0x8A16161A), custom 115% scale, MicroGapPill, and legacy FloatingLocked=true
+            // Simulate v0.2.0 SchemaVersion 2 user with untouched 54% default tint (0x8A16161A), custom 115% scale, and MicroGapPill
             StoredState = new UserState(
                 SchemaVersion: 2,
                 Revision: 4,
@@ -737,8 +733,7 @@ public sealed class SceneCoordinatorTests
                     Appearance = new AppearanceSettings(
                         Shape: GlassShape.MicroGapPill,
                         ScalePercent: 115,
-                        GlassTintArgb: AppearanceSettings.LegacyDefaultGlassTintArgb,
-                        FloatingLocked: true)
+                        GlassTintArgb: AppearanceSettings.LegacyDefaultGlassTintArgb)
                 },
                 TrackOverrides: new Dictionary<string, TrackPreference>(StringComparer.Ordinal),
                 AppliedImportFingerprints: new[] { "v2-fp" })
@@ -748,13 +743,12 @@ public sealed class SceneCoordinatorTests
         using var coordinator = new SceneCoordinator(media, lyrics, overlay, @"C:\Temp\SillSchemaV3Test", new NoOpStartupRegistrationService(), time);
         await coordinator.StartAsync();
 
-        // Startup upgrades SchemaVersion 2 -> 3, upgrades untouched 0x8A16161A -> 0x5916161A (35%), sanitizes FloatingLocked=false, and preserves ScalePercent=115 & Shape=MicroGapPill!
+        // Startup upgrades SchemaVersion 2 -> 3, upgrades untouched 0x8A16161A -> 0x5916161A (35%), and preserves ScalePercent=115 & Shape=MicroGapPill!
         Assert.Equal(3, coordinator.CurrentUserState.SchemaVersion);
         Assert.Equal(AppearanceSettings.DefaultGlassTintArgb, coordinator.CurrentScene.Settings.Appearance.GlassTintArgb);
         Assert.Equal(35, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
         Assert.Equal(115, coordinator.CurrentScene.Settings.Appearance.ScalePercent);
         Assert.Equal(GlassShape.MicroGapPill, coordinator.CurrentScene.Settings.Appearance.Shape);
-        Assert.False(coordinator.CurrentScene.Settings.Appearance.FloatingLocked);
 
         long persistedRevBeforeDrag = lyrics.StoredState.Revision;
 

@@ -1,36 +1,37 @@
 # Sill
 
-**Windows 11 240Hz Tri-Mode Liquid Glass Dynamic Lyrics Island**  
-**Windows 11 240Hz 液态玻璃灵动词岛（三模停靠 · 自由拖拽药丸 · 零延迟穿透）**
+**Windows 11 240Hz See-Through Liquid Glass Dynamic Lyrics Island**<br/>
+**Windows 11 240Hz 通透液态玻璃灵动词岛（真单层毛玻璃 · 浅/深双色自适应 · 零延迟穿透）**
 
-[![Version: v0.2.0](https://img.shields.io/badge/Release-v0.2.0-00B4D8.svg)](https://github.com/bjcdeshu/Sill/releases)
+[![Version: v0.3.0](https://img.shields.io/badge/Release-v0.3.0-00B4D8.svg)](https://github.com/bjcdeshu/Sill/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows_11_x64-0078D4.svg)](https://github.com/bjcdeshu/Sill/releases)
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4.svg)](global.json)
 
-`Sill`（窗台）是一款专为 **Windows 11** 打造的超轻量、原生 **DirectComposition + Direct2D** 液态玻璃桌面灵动词岛。专为高刷 OLED/WOLED 显示器（`240Hz`）与零干扰工作流设计——支持 **屏幕底边吸附、顶边刘海式吸附、以及任意位置可拖拽自由灵动药丸** 三种模式，兼具克制通透的可调液态毛玻璃质感与 **`0.0ms` 鼠标无感穿透闪避**，绝不抢占游戏或 IDE 输入焦点。
+`Sill`（窗台）是一款专为 **Windows 11** 打造的超轻量、原生 **DirectComposition + Direct2D1** 通透液态玻璃桌面灵动词岛。专为高刷 OLED/WOLED 显示器（`240Hz`）与零干扰工作流设计——支持 **屏幕底边吸附、顶边吸附、以及统一 `Ctrl` 唤出切歌/拖拽自由灵动药丸** 三种模式，具备 **浅色 / 深色跟随系统自适应**、**原生 Direct2D1 无边框系统托盘快捷面板** 与 **`0.0ms` 鼠标无感穿透闪避**，绝不抢占游戏或 IDE 输入焦点。
 
 > **Direct Download / 即开即用单文件版**: Download standalone `Sill.exe` from [**Releases**](https://github.com/bjcdeshu/Sill/releases) (zero runtime installation required).
 
 ---
 
-## 核心特性 · Key Features
+## 核心特性 · Key Features (`v0.3.0`)
 
-- **三模停靠与跨屏智能生长（Tri-Mode Docking & Edge-Aware Floating Pill）**
-  - **下吸附（`Bottom` · 默认）**：锚定于屏幕物理下边框，内置 **齐底无耳玻璃坞（`FlushBottomTab`）** 与 **`2.5 DIP` 磁吸微缝胶囊（`MicroGapPill`）** 两种轮廓。
-  - **上吸附（`Top` · 顶栏模式）**：镜像贴合屏幕物理上边框（`R_top = 0` 无缝垂落或 `2.5 DIP` 顶部微缝胶囊），支持向上缩回上边框（`-Y`）与向下展开 `Ctrl + 悬停` 迷你切歌栏。
-  - **自由灵动药丸（`Floating` · 可拖拽胶囊）**：全圆角液态玻璃胶囊（`R = H/2`），具备 **左 / 中 / 右边缘自适应向内生长锚点**（贴左向右长、贴右向左长、居中对称展开，长短句切换绝不越界或跳动）。未锁定时支持跨多显示器混合 DPI 丝滑拖拽（`MA_NOACTIVATE` 不抢焦点，右键一键锁定）；锁定后立即恢复 `0.0ms` 物理鼠标穿透与雾化闪避。
-- **可调液态玻璃浓度与前景永不褪色（0%–100% Liquid Glass Clarity）**
-  - 原生 `Windows.UI.Composition` `HostBackdropBrush` 实时背景高斯毛玻璃 + `Vortice.Direct2D1` / `DirectWrite` 渲染——**零 WinUI 3 XAML 开销、零 Win2D 运行库依赖、播放全程零 `SetWindowPos` 窗口缩放抖动**。
-  - 支持 **`0% ~ 100%` 玻璃底色不透明度无级调节**（`20% 冰晶` / `35% 轻透` / `54% 标准烟熏` / `78% 深邃` / `100% 经典纯黑零模糊开销`）与独立 **毛玻璃模糊开关（Acrylic Blur）**——严格遵循“仅调节玻璃底面，前景歌词（含 `3px` 暗衬描边）、圆角封面与 5 柱频谱永不发灰褪色”的光学准则。
-- **全新 WinShun 深色设置工作台（Redesigned Settings Studio）**
-  - 按需懒加载独立 STA 线程（后台常驻时 **零 WPF 组件加载**，关闭窗口立即释放视觉树），全自绘零塑料感暗色控件，顶部内嵌 **实时交互微缩桌面舞台（Live Mini-Stage Preview）**，涵盖 `外观与停靠`、`歌词与律动`、`播放器与过滤`、`快捷键与行为`、`搜词与迁移`、`关于 Sill` 六大页面，以及 `100%` 标准基准缩放（`85% ~ 160%` 无级滑块与 `90%..150%` 预设档位）。
-- **`0.0ms` 物理级点击穿透与 RWBG WOLED 240Hz 逐字渲染**
-  - **双窗口分离架构（Dual-HWND）**：视觉窗口永久持有 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`，点击与滚轮 **`0.0ms` 直穿底层窗口**；按住 **`Ctrl` + 悬停** 无感唤出 `⏮ / ⏸·▶ / ⏭` 迷你切歌栏。
-  - **RWBG WOLED 防彩边护眼**：强制灰度字形抗锯齿（`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`）、峰值亮白钳制 `#F2F2F5`、240Hz 逐字卡拉 OK 扫词与 `-1 DIP` 微浮柔光、暂停自动压暗/隐身，以及全屏应用/游戏自动避让。
+- **真单层通透液态玻璃与局部字形柔光衬底（True See-Through Single-Blur Liquid Glass）**
+  - 原生 `Windows.UI.Composition` `HostBackdropBrush` 单层背景毛玻璃 + `CLSID_D2D1ColorMatrix`（`1.32x` Rec.709 色彩通透度增强）+ `Vortice.Direct2D1` / `DirectWrite` 渲染——**零 WinUI 3 XAML 开销、零 Win2D 运行库依赖、播放全程零 `SetWindowPos` 窗口缩放抖动**。
+  - 默认 **`35% 通透`** 底色浓度，支持 **`0% ~ 100%` 玻璃不透明度无级调节**（`20% 高透` / `35% 通透（默认）` / `50% 标准` / `75% 浓色` / `100% 纯色`）与独立 **毛玻璃模糊开关**；采用双阶局部字形轮廓柔光（深色底暗衬 / 浅色底白霜光晕），背景通透显色的同时确保前景歌词在明亮与暗色窗口上始终 `100%` 锐利清晰。
+- **跟随系统浅色 / 深色双主题实时联动（Auto Light / Dark Theme）**
+  - 支持 **`跟随系统` / `浅色` / `深色`** 三种直观主题模式，实时监听 Windows 11 个性化注册表与 `WM_SETTINGCHANGE` 广播：灵动词岛与设置工作台自动适配应用主题（浅色 `#F6F8FC` 霜白玻璃 + `#14161C` 墨色字形 + 外部接触细边；深色 `#141418` 液态玻璃 + `#F2F2F5` 防过曝亮白），托盘面板自动对齐系统任务栏主题。
+- **零常驻开销原生 Direct2D1 托盘快捷面板（Redesigned Direct2D1 Tray Flyout）**
+  - 纯 Win32 `WS_POPUP` + `Direct2D1` / `DirectWrite` / `WIC` 实时绘制 `344×340 DIP` 圆角面板（关闭即销毁，后台常驻 **零 HWND / 零 WPF 内存占用**），支持顶部（含 `StartAllBack` 贴顶自动隐藏任务栏）与底部任务栏边缘智能定位，集成主题切换、当前曲目封面与切歌控制、三模停靠切换、`120Hz` 无磁盘阻塞实时不透明度滑块、快捷开关与 `±0.1s` 歌词偏移微调。
+- **三模停靠与统一 `Ctrl` 唤出切歌 + `240Hz` 拖拽自由药丸（Unified `Ctrl` Skip + Drag Pill）**
+  - **下吸附（`Bottom` · 默认）** 与 **上吸附（`Top`）**：内置 **齐边无耳玻璃坞（`FlushBottomTab`）** 与 **`2.5 DIP` 磁吸微缝胶囊（`MicroGapPill`）** 两种轮廓。
+  - **灵动药丸（`Floating`）**：平时与停靠模式完全一致——**`0.0ms` 物理鼠标直穿 + 自动雾化渐隐**，无需任何手动解锁/右键锁定仪式；按住 **`Ctrl`**（支持 `200ms` 原地零位移唤出或 `120ms` 移入唤出，自动识别并避让 `Ctrl+C` / `Ctrl+滚轮缩放` 等组合键）即可直接点击 `⏮ / ⏸·▶ / ⏭` 切歌，或按住药丸任意区域跨多显示器混合 DPI `240Hz` 丝滑拖拽定位（支持左 / 中 / 右向内生长锚点）。
+- **按需懒加载六页设置工作台与精细多尺寸图标（Settings Studio & Multi-Size Brand Icon）**
+  - 独立 STA 线程按需加载 `Sill 设置` 工作台（支持多 STA 反复开关与浅/深主题无闪烁实时切换），顶部内嵌 **实时交互微缩桌面舞台（Live Mini-Stage Preview）**，涵盖 `外观与停靠`、`歌词与律动`、`播放器与过滤`、`快捷键与行为`、`搜词与迁移`、`关于 Sill` 六大页面。
+  - 全新像素级对齐 8 帧多尺寸矢量图标（`16px ~ 256px` 内嵌 `Assets\Sill.ico`，完美适配 `100% / 125% / 150% / 200%` 系统托盘与任务栏）。
 - **跨源目录级精准逐字歌词与切歌封面秒级同步**
-  - **多源交叉目录校准匹配引擎**：洁净室解析网易云 `YRC`、QQ 音乐 `QRC`（含 `soso` 双通道防限流回退）、酷狗两步 Hash 精准 `KRC`、`TTML` 与 `LRC`；独创 **跨源官方专辑时长推断与中日/中英译名桥接**，彻底拦截 `59s` 彩铃片段、`72s` 翻唱恶搞与未请求 `Live` 版本。
-  - **原生适配网易云音乐 `v3.1.43+`**：无需安装任何第三方插件，内置 SMTC 延迟封面哈希防残留主动探测（切歌封面与 5 柱封面取色频谱实时刷新）及三级混合时间轴引擎（SMTC PLL + `<=15ms` 浅层只读 UIA 探测 + 单调时钟），并支持一键只读迁移 `Lyricify Fusion` 配置与缓存。
+  - **多源交叉目录校准匹配引擎**：洁净室解析网易云 `YRC`、QQ 音乐 `QRC`（含 `soso` 双通道防限流回退）、酷狗两步 Hash 精准 `KRC`、`TTML` 与 `LRC`；内置跨源官方专辑时长推断与中日/中英译名桥接，彻底拦截彩铃片段、翻唱恶搞与未请求 `Live` 版本。
+  - **原生适配网易云音乐 `v3.1.43+`**：无需第三方插件，内置 SMTC 延迟封面防残留探测、WASAPI 5 柱封面取色频谱与三级混合时间轴引擎（SMTC PLL + `<=15ms` 浅层只读 UIA 探测 + 单调时钟），支持一键只读同步 `Lyricify Fusion` 配置与缓存。
 
 ---
 
@@ -38,12 +39,11 @@
 
 | 操作 / Action | 默认方式 / Default Trigger |
 | :--- | :--- |
-| **自动闪避并穿透点击** | 鼠标直接移入词岛（`0ms` 穿透至底层窗口） |
-| **唤出迷你切歌控制栏** | 按住 **`Ctrl`** 并移入词岛（点击 `⏮ / ⏸·▶ / ⏭` 不抢焦点） |
-| **自由药丸拖拽 / 快速锁定** | 自由药丸未锁定时左键拖拽定位，**右键单击药丸** 一键锁定穿透 |
+| **自动闪避并穿透点击** | 鼠标直接移入词岛（三模均保持 `0.0ms` 穿透至底层窗口） |
+| **唤出迷你切歌栏 / 拖拽自由药丸** | 按住 **`Ctrl`** 悬停或移入词岛（点击 `⏮ / ⏸·▶ / ⏭` 切歌；自由药丸模式下按住其余区域直接拖拽定位，全程不抢焦点） |
 | **显示 / 隐藏灵动词岛** | **`Alt + Shift + D`**（若被占用自动回退至 `Alt + Shift + L`，支持录制自定义热键或单 `F1–F24`） |
 | **刷新 / 重新匹配歌词** | **`Alt + Shift + R`**（若被占用自动回退至 `Alt + Shift + F5`） |
-| **切换停靠 / 缩放 / 浓度 / 设置** | 系统托盘 `Sill` 图标深色快捷菜单或打开 `Sill 设置` 工作台 |
+| **快捷调节主题 / 停靠 / 不透明度 / 偏移** | 单击系统托盘 `Sill` 图标打开原生 Direct2D1 快捷面板（双击打开设置工作台，中键播放/暂停） |
 
 ```powershell
 .\Sill.exe --toggle            # 显示 / 隐藏灵动词岛
@@ -51,7 +51,7 @@
 .\Sill.exe --next              # 下一首
 .\Sill.exe --prev              # 上一首
 .\Sill.exe --refresh           # 重新匹配当前歌曲歌词
-.\Sill.exe --settings          # 打开 WinShun 深色设置工作台
+.\Sill.exe --settings          # 打开 Sill 设置工作台（浅色/深色自适应）
 .\Sill.exe --search            # 打开多源手动搜词与绑定页面
 .\Sill.exe --import-lyricify   # 只读同步 Lyricify Fusion 本地配置与绑定
 .\Sill.exe --headless-smoke    # 无感验证 GPU/HostBackdrop/SMTC（不弹窗、不抢焦点）
@@ -70,11 +70,11 @@ Sill/
 │   ├── build.ps1                 # Debug/Release 构建 + win-x64 独立单文件原子发布 (dist/Sill.exe)
 │   └── verify.ps1                # 全量构建 + 4 组 xUnit 测试套件 + 无感 --headless-smoke 验证门禁
 ├── src/
-│   ├── Sill.Contracts/           # 跨模块只读契约、三模停靠/透明度配置与 IPC 命令定义
-│   ├── Sill.Core.Media/          # GSMTC 音乐优先过滤、延迟封面防残留同步、混合时钟、WASAPI 5 段频谱
-│   ├── Sill.Core.Lyrics/         # YRC/QRC/KRC/TTML/LRC 解析、跨源时长/译名校准匹配、SQLite v3 缓存
-│   ├── Sill.Overlay/             # 双 HWND 宿主、底/顶/自由药丸三模几何、液态玻璃清晰度与 240Hz 渲染
-│   └── Sill.App/                 # 命名管道 IPC、SceneCoordinator、深色托盘、WinShun 六页设置工作台与微缩舞台
+│   ├── Sill.Contracts/           # 跨模块只读契约、浅/深主题令牌、三模停靠与 IPC 命令定义
+│   ├── Sill.Core.Media/          # GSMTC 音乐优先过滤、系统个性化主题监听、混合时钟、WASAPI 5 段频谱
+│   ├── Sill.Core.Lyrics/         # YRC/QRC/KRC/TTML/LRC 解析、跨源时长/译名校准匹配、SQLite 缓存与迁移
+│   ├── Sill.Overlay/             # 双 HWND 宿主、单层通透液态玻璃、局部字形光晕、Ctrl 零位移唤出与 240Hz 渲染
+│   └── Sill.App/                 # 命名管道 IPC、SceneCoordinator、Direct2D1 托盘快捷面板、双主题设置工作台与图标
 └── tests/
     ├── Sill.Core.Media.Tests/
     ├── Sill.Core.Lyrics.Tests/

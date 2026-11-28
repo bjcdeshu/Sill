@@ -144,7 +144,6 @@ public enum AppCommandKind
     CollapseMiniPlayer,
     Seek,
     UpdateFloatingPosition,
-    ToggleFloatingLock,
     ResetFloatingPosition
 }
 
@@ -475,8 +474,7 @@ public sealed record AppearanceSettings(
     uint PrimaryTextArgb = 0xFFF2F2F5,
     uint UnsungTextArgb = 0x73F2F2F5,
     uint SecondaryTextArgb = 0xFFC5C5C5,
-    uint GlassTintArgb = 0x8A16161A,
-    bool AdaptiveBrightBackdropTint = true,
+    uint GlassTintArgb = AppearanceSettings.DefaultGlassTintArgb,
     bool BezelReflectionLine = true,
     bool ShowCoverArt = true,
     bool ShowSpectrum = true,
@@ -484,7 +482,6 @@ public sealed record AppearanceSettings(
     IslandDockMode DockMode = IslandDockMode.Bottom,
     double? FloatingNormalizedX = null,
     double? FloatingNormalizedY = null,
-    bool FloatingLocked = false,
     string? FloatingMonitorId = null,
     bool GlassBlurEnabled = true,
     ThemeMode Theme = ThemeMode.System)

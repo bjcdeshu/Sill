@@ -156,7 +156,7 @@ public static class CliCommandParser
 
     public static string BuildUsageText() =>
         """
-        Sill — Windows 11 240Hz Bottom-Anchored Liquid Glass Lyric Island
+        Sill — Windows 11 240Hz Tri-Mode See-Through Liquid Glass Lyric Island
 
         Usage:
           Sill.exe [options]
@@ -167,7 +167,7 @@ public static class CliCommandParser
           --next              Skip to next track
           --prev              Return to previous track
           --refresh           Force re-match lyrics (bypass cache)
-          --settings          Open Sill dark Settings Studio
+          --settings          Open Sill Settings Studio
           --search            Open manual lyric search & binding view
           --import-lyricify   Import Lyricify Fusion habits/cache (read-only)
           --quit              Gracefully exit running Sill instance

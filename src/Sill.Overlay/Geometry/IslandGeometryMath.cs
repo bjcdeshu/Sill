@@ -96,8 +96,7 @@ public sealed record IslandLayoutMetrics(
     TransportBarLayoutPx TransportBar,
     IslandDockMode DockMode = IslandDockMode.Bottom,
     HorizontalGrowthAnchor HorizontalAnchor = HorizontalGrowthAnchor.Center,
-    VerticalGrowthAnchor VerticalAnchor = VerticalGrowthAnchor.Bottom,
-    bool IsFloatingUnlocked = false);
+    VerticalGrowthAnchor VerticalAnchor = VerticalGrowthAnchor.Bottom);
 
 public readonly record struct FloatingAnchorCoordinate(
     string MonitorId,
@@ -729,8 +728,7 @@ public static class IslandGeometryMath
             TransportBar: transportLayout,
             DockMode: dockMode,
             HorizontalAnchor: hAnchor,
-            VerticalAnchor: vAnchor,
-            IsFloatingUnlocked: false);
+            VerticalAnchor: vAnchor);
     }
 
     private static TransportBarLayoutPx ComputeTransportBarLayout(

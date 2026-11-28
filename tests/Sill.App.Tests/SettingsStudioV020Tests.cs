@@ -151,8 +151,7 @@ public sealed class SettingsStudioV020Tests
         AppearanceSettings floatingUnlocked = new AppearanceSettings(
             Shape: GlassShape.FlushBottomTab,
             Vanish: VanishStyle.SlideIntoBezel,
-            DockMode: IslandDockMode.Floating,
-            FloatingLocked: false);
+            DockMode: IslandDockMode.Floating);
         BehaviorSettings beh = new BehaviorSettings(HoverHide: true);
 
         Assert.Equal(GlassShape.MicroGapPill, MiniStageMath.ResolveEffectiveShape(floatingUnlocked));

@@ -385,7 +385,7 @@ public sealed class HeadlessCompositionSmokeTests
         Assert.Null(controller.LastBackdropDiagnostic);
 
         // 3. Unified Floating Pill Mode:
-        //    - Passive Floating is ALWAYS 0.0ms click-through (IsInputCaptureActive == false) even with FloatingLocked = false!
+        //    - Passive Floating is ALWAYS 0.0ms click-through (IsInputCaptureActive == false)!
         //    - Summoned Floating (MiniPlayerExpanded = true) enables input capture + 240Hz multi-monitor drag!
         var floatingSettings = baseScene.Settings with
         {
@@ -393,8 +393,7 @@ public sealed class HeadlessCompositionSmokeTests
             {
                 DockMode = IslandDockMode.Floating,
                 FloatingNormalizedX = 0.5,
-                FloatingNormalizedY = 0.85,
-                FloatingLocked = false
+                FloatingNormalizedY = 0.85
             }
         };
         controller.ApplyScene(baseScene with

@@ -1130,10 +1130,37 @@ public sealed class TrayFlyoutWindow : IDisposable
                 break;
 
             case TrayFlyoutHitTarget.FooterQuit:
-                _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.Quit));
+            {
+                int? pendingWheelBeforeQuit = _pendingWheelPercent;
+                _pendingWheelPercent = null;
                 Close(TrayFlyoutCloseReason.ActionNavigated);
+                _ = FlushPendingOpacityThenQuitAsync(pendingWheelBeforeQuit);
                 break;
+            }
         }
+    }
+
+    private async System.Threading.Tasks.Task FlushPendingOpacityThenQuitAsync(int? pendingWheelPercent)
+    {
+        if (pendingWheelPercent is int pct)
+        {
+            int clamped = Math.Clamp(pct, 0, 100);
+            try
+            {
+                await _coordinator.UpdateSettingsAsync(s => s with
+                {
+                    Appearance = s.Appearance with
+                    {
+                        GlassTintArgb = SillTheme.WithGlassOpacityPercent(s.Appearance.GlassTintArgb, clamped)
+                    }
+                }).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        await _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.Quit)).ConfigureAwait(false);
     }
 
     private void RenderFrame()

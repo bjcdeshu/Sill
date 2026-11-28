@@ -134,8 +134,9 @@ public sealed class IslandGeometryTests
             Assert.Equal(0, Math.Abs(shift) % 2);
         }
 
-        // v0.3.0 Dual-theme glass tint preserves stored alpha verbatim (zero +30 alpha darkening hijack!)
-        var seeThrough35 = new AppearanceSettings(GlassTintArgb: AppearanceSettings.DefaultGlassTintArgb);
+        // v0.3.0 Dual-theme glass tint defaults to 35% see-through (0x5916161A) and preserves stored alpha verbatim
+        var seeThrough35 = new AppearanceSettings();
+        Assert.Equal(AppearanceSettings.DefaultGlassTintArgb, seeThrough35.GlassTintArgb);
         Assert.Equal(0x59141418u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(seeThrough35, isLight: false));
         Assert.Equal(0x59F6F8FCu, IslandGeometryMath.ResolveEffectiveGlassTintArgb(seeThrough35, isLight: true));
 
@@ -220,7 +221,6 @@ public sealed class IslandGeometryTests
 
         Assert.Equal(HorizontalGrowthAnchor.Left, leftNarrow.HorizontalAnchor);
         Assert.Equal(VerticalGrowthAnchor.Top, leftNarrow.VerticalAnchor);
-        Assert.False(leftNarrow.IsFloatingUnlocked);
         Assert.Equal(0, leftNarrow.DriftOffsetPx);
         Assert.Equal(leftNarrow.IslandCanvasPx.Height * 0.5f, leftNarrow.IslandCanvasPx.TopRadiusPx, precision: 2);
         Assert.Equal(leftNarrow.IslandCanvasPx.Height * 0.5f, leftNarrow.IslandCanvasPx.BottomRadiusPx, precision: 2);

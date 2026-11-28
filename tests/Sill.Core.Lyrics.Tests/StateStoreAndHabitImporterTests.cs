@@ -281,4 +281,47 @@ public sealed class StateStoreAndHabitImporterTests : IDisposable
         Assert.Equal(UserState.CurrentSchemaVersion, preview.ProposedState.SchemaVersion);
         Assert.Equal(AppearanceSettings.DefaultGlassTintArgb, preview.ProposedState.Settings.Appearance.GlassTintArgb);
     }
+
+    [Fact]
+    public async Task JsonUserStateStore_ToleratesLegacyV020FloatingLockedAndRetiredFields()
+    {
+        string settingsPath = Path.Combine(_tempDir, "LegacyV020", "settings.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+
+        const string legacyV020Json = """
+            {
+              "schemaVersion": 2,
+              "revision": 3,
+              "settings": {
+                "appearance": {
+                  "shape": "MicroGapPill",
+                  "scalePercent": 110,
+                  "glassTintArgb": 2316703258,
+                  "adaptiveBrightBackdropTint": true,
+                  "dockMode": "Floating",
+                  "floatingNormalizedX": 0.42,
+                  "floatingNormalizedY": 0.80,
+                  "floatingLocked": true,
+                  "glassBlurEnabled": true
+                },
+                "hotkeys": [
+                  { "command": "ToggleFloatingLock", "modifiers": "Alt", "virtualKey": 76 }
+                ]
+              },
+              "trackOverrides": {},
+              "appliedImportFingerprints": []
+            }
+            """;
+        await File.WriteAllTextAsync(settingsPath, legacyV020Json);
+
+        using var store = new JsonUserStateStore(settingsPath);
+        UserState loaded = await store.ReadAsync(CancellationToken.None);
+        Assert.Equal(2, loaded.SchemaVersion);
+        Assert.Equal(3, loaded.Revision);
+        Assert.Equal(GlassShape.MicroGapPill, loaded.Settings.Appearance.Shape);
+        Assert.Equal(110, loaded.Settings.Appearance.ScalePercent);
+        Assert.Equal(AppearanceSettings.LegacyDefaultGlassTintArgb, loaded.Settings.Appearance.GlassTintArgb);
+        Assert.Equal(IslandDockMode.Floating, loaded.Settings.Appearance.DockMode);
+        Assert.Equal(0.42, loaded.Settings.Appearance.FloatingNormalizedX);
+    }
 }

@@ -14,9 +14,10 @@ public sealed class ContractsAndThemeV030Tests
     {
         var app = new AppearanceSettings();
         Assert.Equal(ThemeMode.System, app.Theme);
-        Assert.Equal(AppearanceSettings.LegacyDefaultGlassTintArgb, app.GlassTintArgb);
+        Assert.Equal(AppearanceSettings.DefaultGlassTintArgb, app.GlassTintArgb);
         Assert.Equal(35, AppearanceSettings.DefaultGlassOpacityPercent);
         Assert.Equal(0x5916161Au, AppearanceSettings.DefaultGlassTintArgb);
+        Assert.Equal(0x8A16161Au, AppearanceSettings.LegacyDefaultGlassTintArgb);
 
         Assert.False(EnvironmentSnapshot.Default.AppsUseLightTheme);
         Assert.False(EnvironmentSnapshot.Default.SystemUsesLightTheme);

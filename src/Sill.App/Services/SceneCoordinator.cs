@@ -362,14 +362,6 @@ public sealed class SceneCoordinator : IDisposable
                 }
                 break;
 
-            case AppCommandKind.ToggleFloatingLock:
-                // Manual floating lock is retired in v0.3.0 (unified Ctrl summon + drag); keep command no-op safe.
-                await UpdateSettingsAsync(s => s with
-                {
-                    Appearance = s.Appearance with { FloatingLocked = false }
-                }, cancel).ConfigureAwait(false);
-                break;
-
             case AppCommandKind.ResetFloatingPosition:
                 await UpdateSettingsAsync(s => s with
                 {
@@ -377,8 +369,7 @@ public sealed class SceneCoordinator : IDisposable
                     {
                         FloatingNormalizedX = AppearanceSettings.DefaultFloatingNormalizedX,
                         FloatingNormalizedY = AppearanceSettings.DefaultFloatingNormalizedY,
-                        FloatingMonitorId = null,
-                        FloatingLocked = false
+                        FloatingMonitorId = null
                     }
                 }, cancel).ConfigureAwait(false);
                 break;
@@ -1648,7 +1639,6 @@ public sealed class SceneCoordinator : IDisposable
                 Vanish = vanish,
                 DockMode = dockMode,
                 Theme = theme,
-                FloatingLocked = false,
                 FloatingNormalizedX = floatX,
                 FloatingNormalizedY = floatY,
                 ScalePercent = Math.Clamp(settings.Appearance.ScalePercent, 85, 160),

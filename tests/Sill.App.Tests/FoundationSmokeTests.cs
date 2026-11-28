@@ -14,7 +14,8 @@ public sealed class FoundationSmokeTests
         Assert.Equal(IslandDockMode.Bottom, defaults.Appearance.DockMode);
         Assert.Equal(100, defaults.Appearance.ScalePercent);
         Assert.True(defaults.Appearance.GlassBlurEnabled);
-        Assert.False(defaults.Appearance.FloatingLocked);
+        Assert.Equal(AppearanceSettings.DefaultGlassTintArgb, defaults.Appearance.GlassTintArgb);
+        Assert.Equal(ThemeMode.System, defaults.Appearance.Theme);
         Assert.Null(defaults.Appearance.FloatingNormalizedX);
         Assert.Null(defaults.Appearance.FloatingNormalizedY);
         Assert.Equal(0.5, AppearanceSettings.DefaultFloatingNormalizedX);
