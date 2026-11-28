@@ -384,7 +384,7 @@ public class StudioSegmentedControl : FrameworkElement
                 {
                     double hlY = StudioRender.Snap(thumbRect.Top + 1.0, dpi) + 0.5;
                     dc.DrawLine(
-                        new WpfPen(WinShunStudioTokens.CardTopHighlightBrush, 1.0),
+                        WinShunStudioTokens.CardTopHighlightPen,
                         new WpfPoint(snappedThumb.Left + 6.0, hlY),
                         new WpfPoint(snappedThumb.Right - 6.0, hlY));
                 }

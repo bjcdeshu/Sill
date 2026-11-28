@@ -19,7 +19,11 @@ public sealed class StaMessageWindow : IDisposable
     public const uint WM_QUIT = 0x0012;
     public const uint WM_QUERYENDSESSION = 0x0011;
     public const uint WM_ENDSESSION = 0x0016;
+    public const uint WM_SETTINGCHANGE = 0x001A;
+    public const uint WM_DISPLAYCHANGE = 0x007E;
+    public const uint WM_DPICHANGED = 0x02E0;
     public const uint WM_HOTKEY = 0x0312;
+    public const uint WM_THEMECHANGED = 0x031A;
     public const uint WM_APP = 0x8000;
     public const uint WM_TRAYICON = WM_APP + 1;
     public const uint WM_MARSHAL_QUEUE = WM_APP + 2;
@@ -179,6 +183,8 @@ public sealed class StaMessageWindow : IDisposable
     public event Action<int>? HotkeyPressed;
     public event Action<IntPtr, IntPtr>? TrayMessageReceived;
     public event Action? TaskbarCreated;
+    public event Action? DisplayMetricsChanged;
+    public event Action? SystemThemeOrSettingChanged;
     public event Action? SessionEnding;
 
     public bool Post(Action action)
@@ -297,6 +303,16 @@ public sealed class StaMessageWindow : IDisposable
             return IntPtr.Zero;
         }
 
+        if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED)
+        {
+            try { DisplayMetricsChanged?.Invoke(); } catch { }
+        }
+
+        if (msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED)
+        {
+            try { SystemThemeOrSettingChanged?.Invoke(); } catch { }
+        }
+
         if (msg == WM_ENDSESSION && wParam != IntPtr.Zero)
         {
             try { SessionEnding?.Invoke(); } catch { }
@@ -332,6 +348,8 @@ public sealed class StaMessageWindow : IDisposable
         HotkeyPressed = null;
         TrayMessageReceived = null;
         TaskbarCreated = null;
+        DisplayMetricsChanged = null;
+        SystemThemeOrSettingChanged = null;
         SessionEnding = null;
 
         if (_hwnd != IntPtr.Zero)

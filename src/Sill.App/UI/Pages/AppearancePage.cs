@@ -10,22 +10,22 @@ using Sill.App.UI.Controls;
 using Sill.App.UI.Stage;
 using Sill.Contracts;
 
+using ThemeMode = Sill.Contracts.ThemeMode;
 using WpfButton = System.Windows.Controls.Button;
-using WpfHorizontalAlignment = System.Windows.HorizontalAlignment;
 using WpfOrientation = System.Windows.Controls.Orientation;
 
 namespace Sill.App.UI.Pages;
 
 /// <summary>
-/// Page 1: 外观与停靠 — Pinned Live Mini-Stage Preview + Tri-Mode Docking, Floating Pill Controls,
-/// Liquid Glass Silhouette &amp; Vanish, 0%..100% Glass Opacity &amp; Acrylic Blur (#61), and 100%-anchored Scaling.
+/// Page 1: 外观与停靠 — Pinned Live Mini-Stage Preview + Auto Light/Dark Theme, Tri-Mode Docking,
+/// Liquid Glass Silhouette &amp; Vanish, 0%..100% True See-Through Glass Opacity (35% default), and 100%-anchored Scaling.
 /// </summary>
 public sealed class AppearancePage : IStudioPage
 {
     private static readonly int[] ScalePresetValues = { 90, 100, 110, 120, 135, 150 };
     private static readonly double[] ScaleSnapStops = { 90, 100, 110, 120, 135, 150 };
-    private static readonly int[] OpacityPresetValues = { 20, 35, 54, 78, 100 };
-    private static readonly double[] OpacitySnapStops = { 0, 20, 35, 54, 78, 100 };
+    private static readonly int[] OpacityPresetValues = { 20, 35, 50, 75, 100 };
+    private static readonly double[] OpacitySnapStops = { 0, 20, 35, 50, 75, 100 };
 
     private readonly SceneCoordinator _coordinator;
     private readonly StudioSettingsWriter _writer;
@@ -33,10 +33,9 @@ public sealed class AppearancePage : IStudioPage
 
     private readonly Grid _rootGrid;
     private readonly MiniStagePreview _miniStage;
+    private readonly StudioSegmented<ThemeMode> _themeSegmented;
     private readonly StudioSegmented<IslandDockMode> _dockSegmented;
     private readonly StackPanel _floatingSubPanel;
-    private readonly StudioToggleSwitch _floatingLockToggle;
-    private readonly TextBlock _floatingLockSubtitle;
     private readonly TextBlock _floatingPositionReadout;
     private readonly WpfButton _resetFloatingBtn;
 
@@ -55,7 +54,6 @@ public sealed class AppearancePage : IStudioPage
     private readonly StudioSmoothSlider _opacitySlider = null!;
     private readonly TextBlock _opacityReadout = null!;
     private readonly StudioToggleSwitch _glassBlurToggle;
-    private readonly StudioToggleSwitch _adaptiveBrightToggle;
     private readonly StudioInfoBar _transparencyOffInfoBar;
 
     private readonly StudioSegmented<int> _scalePresets;
@@ -90,7 +88,7 @@ public sealed class AppearancePage : IStudioPage
 
         _opacityThrottle = _writer.CreateThrottledChannel<int>((s, pct) => s with
         {
-            Appearance = s.Appearance with { GlassTintArgb = WinShunStudioTokens.WithOpacityPercent(s.Appearance.GlassTintArgb, pct) }
+            Appearance = s.Appearance with { GlassTintArgb = SillTheme.WithGlassOpacityPercent(s.Appearance.GlassTintArgb, pct) }
         });
 
         _floatingPosThrottle = _writer.CreateThrottledChannel<(double X, double Y)>((s, pos) => s with
@@ -134,14 +132,31 @@ public sealed class AppearancePage : IStudioPage
         var scrollViewer = new StudioThinScrollViewer(new Thickness(24, 2, 24, 22));
         var cardsStack = new StackPanel();
 
-        // --- Card 1: 停靠模式与自由药丸 ---
-        var dockCard = new SectionCard("停靠模式与自由定位", "支持屏幕下沿吸附、顶部刘海式吸附与任意位置自由拖拽药丸");
+        // --- Card 0: 界面与词岛主题 ---
+        var themeCard = new SectionCard("界面与词岛主题", "自动同步 Windows 系统浅色/深色个性化设置，或指定固定主题外观");
+        _themeSegmented = new StudioSegmented<ThemeMode>(
+            new[]
+            {
+                new StudioSegmentOption<ThemeMode>("跟随系统", ThemeMode.System),
+                new StudioSegmentOption<ThemeMode>("浅色", ThemeMode.Light),
+                new StudioSegmentOption<ThemeMode>("深色", ThemeMode.Dark)
+            },
+            initialScene.Settings.Appearance.Theme);
+        _themeSegmented.UserValueSelected += mode => _writer.Write(s => s with
+        {
+            Appearance = s.Appearance with { Theme = mode }
+        });
+        themeCard.AddRow(SettingRow.Stacked("主题模式", _themeSegmented));
+        cardsStack.Children.Add(themeCard);
+
+        // --- Card 1: 停靠模式与灵动药丸 ---
+        var dockCard = new SectionCard("停靠模式与自由定位", "支持屏幕下沿吸附、顶部吸附与任意位置灵动药丸");
         _dockSegmented = new StudioSegmented<IslandDockMode>(
             new[]
             {
                 new StudioSegmentOption<IslandDockMode>("下吸附 · 默认", IslandDockMode.Bottom, "下吸附"),
                 new StudioSegmentOption<IslandDockMode>("上吸附", IslandDockMode.Top, "上吸附"),
-                new StudioSegmentOption<IslandDockMode>("自由灵动药丸", IslandDockMode.Floating, "自由药丸")
+                new StudioSegmentOption<IslandDockMode>("灵动药丸", IslandDockMode.Floating, "灵动药丸")
             },
             initialScene.Settings.Appearance.DockMode);
         _dockSegmented.UserValueSelected += mode => _writer.Write(s => s with
@@ -158,24 +173,6 @@ public sealed class AppearancePage : IStudioPage
             Margin = new Thickness(0, 4, 0, 4)
         });
 
-        _floatingLockToggle = new StudioToggleSwitch(initialScene.Settings.Appearance.FloatingLocked);
-        _floatingLockToggle.UserToggled += locked => _writer.Write(s => s with
-        {
-            Appearance = s.Appearance with { FloatingLocked = locked }
-        });
-        _floatingLockSubtitle = new TextBlock();
-        _floatingSubPanel.Children.Add(SettingRow.Inline(
-            "锁定自由药丸位置",
-            _floatingLockToggle,
-            subtitleOutRef: _floatingLockSubtitle));
-
-        _floatingSubPanel.Children.Add(new Border
-        {
-            Height = 1,
-            Background = WinShunStudioTokens.RowDividerBrush,
-            Margin = new Thickness(0, 2, 0, 2)
-        });
-
         var resetRightStack = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         _floatingPositionReadout = new TextBlock
         {
@@ -187,7 +184,7 @@ public sealed class AppearancePage : IStudioPage
         resetRightStack.Children.Add(_floatingPositionReadout);
 
         _resetFloatingBtn = StudioWidgets.CreateButton(
-            "重置药丸回屏幕居中",
+            "重置位置",
             () => _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.ResetFloatingPosition)),
             StudioButtonVariant.Secondary,
             StudioIcons.Reset,
@@ -195,9 +192,9 @@ public sealed class AppearancePage : IStudioPage
         resetRightStack.Children.Add(_resetFloatingBtn);
 
         _floatingSubPanel.Children.Add(SettingRow.Inline(
-            "自由药丸坐标",
+            "灵动药丸坐标",
             resetRightStack,
-            "可在上方微缩舞台或真实桌面上直接拖动未锁定的药丸"));
+            "桌面上平时自动隐身穿透；按住 Ctrl 移入药丸即可切歌或直接拖拽定位"));
         dockCard.AddRow(_floatingSubPanel, withTopDivider: false);
 
         _monitorDropdown = new StudioDropdown<string>(StringComparer.Ordinal);
@@ -285,7 +282,7 @@ public sealed class AppearancePage : IStudioPage
         silhouetteCard.AddRow(SettingRow.Inline("边框 1px 微光反射锚线", _bezelReflectionToggle, "磁吸微缝胶囊贴近屏幕边框时的环境微光"));
         cardsStack.Children.Add(silhouetteCard);
 
-        // --- Card 3: 液态玻璃不透明度与清晰度 (#61) ---
+        // --- Card 3: 液态玻璃不透明度与清晰度 ---
         var glassCard = new SectionCard(
             "液态玻璃不透明度与清晰度",
             "仅调节玻璃底面浓淡与模糊；前景歌词、专辑封面与 5 柱频谱永不发灰褪色");
@@ -293,11 +290,11 @@ public sealed class AppearancePage : IStudioPage
         _opacityPresetChips = new StudioChipBar<int>(
             new (string Label, int Value)[]
             {
-                ("20% 冰晶", 20),
-                ("35% 轻透", 35),
-                ("54% 标准（默认）", 54),
-                ("78% 深邃", 78),
-                ("100% 纯黑", 100)
+                ("20% 高透", 20),
+                ("35% 通透（默认）", 35),
+                ("50% 标准", 50),
+                ("75% 浓色", 75),
+                ("100% 纯色", 100)
             });
         _opacityPresetChips.UserPresetClicked += pct =>
         {
@@ -309,7 +306,7 @@ public sealed class AppearancePage : IStudioPage
         };
         glassCard.AddRow(SettingRow.Stacked("快捷浓度预设", _opacityPresetChips));
 
-        int initOpacityPct = WinShunStudioTokens.ArgbToOpacityPercent(initialScene.Settings.Appearance.GlassTintArgb);
+        int initOpacityPct = SillTheme.GlassOpacityPercent(initialScene.Settings.Appearance.GlassTintArgb);
         _opacityReadout = new TextBlock
         {
             Text = $"{initOpacityPct}%",
@@ -318,7 +315,14 @@ public sealed class AppearancePage : IStudioPage
             Width = 48,
             TextAlignment = TextAlignment.Right
         };
-        _opacitySlider = new StudioSmoothSlider(0, 100, initOpacityPct, step: 1, defaultValue: 54, snapStops: OpacitySnapStops, snapRadius: 1.5);
+        _opacitySlider = new StudioSmoothSlider(
+            0,
+            100,
+            initOpacityPct,
+            step: 1,
+            defaultValue: AppearanceSettings.DefaultGlassOpacityPercent,
+            snapStops: OpacitySnapStops,
+            snapRadius: 1.5);
         _opacitySlider.UserValueChanging += val =>
         {
             int pct = (int)Math.Round(val);
@@ -337,9 +341,9 @@ public sealed class AppearancePage : IStudioPage
             _opacityThrottle.Flush(pct);
         };
         glassCard.AddRow(SettingRow.Stacked(
-            "玻璃底色不透明度 (0% ~ 100%)",
+            "玻璃不透明度 (0% ~ 100%)",
             _opacitySlider,
-            "双击滑块可恢复 54% 默认烟熏液态玻璃；100% 为经典纯黑无模糊零开销模式",
+            "双击滑块可恢复 35% 通透（默认）；100% 为不透明纯色零模糊开销模式",
             headerRight: _opacityReadout));
 
         _glassBlurToggle = new StudioToggleSwitch(initialScene.Settings.Appearance.GlassBlurEnabled);
@@ -348,19 +352,9 @@ public sealed class AppearancePage : IStudioPage
             Appearance = s.Appearance with { GlassBlurEnabled = on }
         });
         glassCard.AddRow(SettingRow.Inline(
-            "液态毛玻璃模糊（Acrylic Blur）",
+            "毛玻璃模糊",
             _glassBlurToggle,
-            "关闭后在低不透明度下呈现纯粹无背景悬浮描边歌词"));
-
-        _adaptiveBrightToggle = new StudioToggleSwitch(initialScene.Settings.Appearance.AdaptiveBrightBackdropTint);
-        _adaptiveBrightToggle.UserToggled += on => _writer.Write(s => s with
-        {
-            Appearance = s.Appearance with { AdaptiveBrightBackdropTint = on }
-        });
-        glassCard.AddRow(SettingRow.Inline(
-            "亮色背景自适应护眼加深",
-            _adaptiveBrightToggle,
-            "浅色网页或白底编辑器上方自动微幅加深玻璃底色以保障对比度"));
+            "关闭后在低不透明度下呈现纯粹无背景悬浮歌词"));
 
         _transparencyOffInfoBar = new StudioInfoBar(
             "Windows 系统当前已关闭透明效果，词岛将以纯色底渲染。",
@@ -452,7 +446,7 @@ public sealed class AppearancePage : IStudioPage
             new[]
             {
                 new StudioSegmentOption<AccentMode>("封面智能取色", AccentMode.CoverAccent, "封面取色"),
-                new StudioSegmentOption<AccentMode>("纯净中性白", AccentMode.NeutralGlass, "中性白")
+                new StudioSegmentOption<AccentMode>("纯净中性色", AccentMode.NeutralGlass, "中性色")
             },
             initialScene.Settings.Appearance.SpectrumAccent);
         _spectrumAccentSegmented.UserValueSelected += mode => _writer.Write(s => s with
@@ -483,13 +477,10 @@ public sealed class AppearancePage : IStudioPage
         BehaviorSettings beh = snapshot.Scene.Settings.Behavior;
         EnvironmentSnapshot env = snapshot.Scene.Environment;
 
+        _themeSegmented.SelectedValue = app.Theme;
         _dockSegmented.SelectedValue = app.DockMode;
         bool isFloating = app.DockMode == IslandDockMode.Floating;
         _floatingSubPanel.Visibility = isFloating ? Visibility.Visible : Visibility.Collapsed;
-        _floatingLockToggle.IsOn = app.FloatingLocked;
-        _floatingLockSubtitle.Text = app.FloatingLocked
-            ? "已锁定 · 0.0ms 物理鼠标直穿，移入时触发雾化闪避"
-            : "未锁定 · 可在上方舞台或桌面上直接拖动定位（此时不穿透、不闪避）";
 
         double nx = app.FloatingNormalizedX ?? AppearanceSettings.DefaultFloatingNormalizedX;
         double ny = app.FloatingNormalizedY ?? AppearanceSettings.DefaultFloatingNormalizedY;
@@ -508,7 +499,7 @@ public sealed class AppearancePage : IStudioPage
         _shapeSegmented.IsEnabled = !isFloating;
         if (isFloating)
         {
-            _shapeNoteText.Text = "自由灵动药丸固定采用完整胶囊轮廓（R = H/2）；切回上/下吸附后自动恢复此选择。";
+            _shapeNoteText.Text = "灵动药丸固定采用完整胶囊轮廓（R = H/2）；切回上/下吸附后自动恢复此选择。";
             _shapeNoteText.Visibility = Visibility.Visible;
         }
         else
@@ -521,7 +512,7 @@ public sealed class AppearancePage : IStudioPage
         _vanishSegmented.IsEnabled = vanishSelectable;
         if (isFloating)
         {
-            _vanishNoteText.Text = "自由灵动药丸无屏幕边框可缩回，锁定状态下固定采用雾化渐隐。";
+            _vanishNoteText.Text = "灵动药丸无屏幕边框可缩回，固定采用雾化渐隐。";
             _enableHoverHideLinkBtn.Visibility = Visibility.Collapsed;
             _vanishNoteRow.Visibility = Visibility.Visible;
         }
@@ -542,13 +533,12 @@ public sealed class AppearancePage : IStudioPage
         // Glass Opacity & Blur
         if (!_opacitySlider.IsUserInteracting)
         {
-            int opacityPct = WinShunStudioTokens.ArgbToOpacityPercent(app.GlassTintArgb);
+            int opacityPct = SillTheme.GlassOpacityPercent(app.GlassTintArgb);
             _opacitySlider.Value = opacityPct;
             _opacityReadout.Text = $"{opacityPct}%";
             SyncOpacityPresetSelection(opacityPct);
         }
         _glassBlurToggle.IsOn = app.GlassBlurEnabled;
-        _adaptiveBrightToggle.IsOn = app.AdaptiveBrightBackdropTint;
         _transparencyOffInfoBar.Visibility = env.TransparencyEffectsAllowed ? Visibility.Collapsed : Visibility.Visible;
 
         // Scale & Elements

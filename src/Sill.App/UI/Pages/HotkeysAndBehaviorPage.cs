@@ -239,9 +239,7 @@ public sealed class HotkeysAndBehaviorPage : IStudioPage
             }
 
             _hoverHideToggle.IsOn = beh.HoverHide;
-            _hoverHideSubtitle.Text = (app.DockMode == IslandDockMode.Floating && !app.FloatingLocked)
-                ? "当前处于「未锁定自由药丸」可拖拽状态，锁定药丸位置后自动恢复避让"
-                : "词岛视觉层保持 0.0ms 点击穿透，鼠标移入时同步触发退避动画";
+            _hoverHideSubtitle.Text = "词岛视觉层保持 0.0ms 点击穿透，鼠标移入时同步触发退避动画；按住修饰键移入可呼出切歌与药丸拖拽";
 
             _miniPlayerModifierSegmented.SelectedValue = beh.MiniPlayerModifier;
             _trackToastToggle.IsOn = beh.TrackChangeToast;

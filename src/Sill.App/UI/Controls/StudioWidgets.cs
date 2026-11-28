@@ -58,21 +58,17 @@ public static class StudioWidgets
     public static WpfToolTip CreateDarkToolTip(string text)
     {
         var template = new ControlTemplate(typeof(WpfToolTip));
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.SetValue(Border.BackgroundProperty, WinShunStudioTokens.PopupSurfaceBrush);
-        border.SetValue(Border.BorderBrushProperty, WinShunStudioTokens.PopupBorderBrush);
-        border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
-        border.SetValue(Border.PaddingProperty, new Thickness(8, 5, 8, 5));
-
         var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
-        border.AppendChild(presenter);
-        template.VisualTree = border;
+        template.VisualTree = presenter;
 
-        var tip = new WpfToolTip
+        var contentBorder = new Border
         {
-            Template = template,
-            Content = new TextBlock
+            Background = WinShunStudioTokens.PopupSurfaceBrush,
+            BorderBrush = WinShunStudioTokens.PopupBorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 5, 8, 5),
+            Child = new TextBlock
             {
                 Text = text,
                 FontSize = 12,
@@ -80,7 +76,12 @@ public static class StudioWidgets
                 FontFamily = WinShunStudioTokens.UiFont
             }
         };
-        return tip;
+
+        return new WpfToolTip
+        {
+            Template = template,
+            Content = contentBorder
+        };
     }
 
     public static void AttachToolTip(FrameworkElement element, string? text)

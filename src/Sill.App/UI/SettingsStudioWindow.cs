@@ -19,6 +19,7 @@ using Sill.App.UI.Controls;
 using Sill.App.UI.Pages;
 using Sill.Contracts;
 
+using ThemeMode = Sill.Contracts.ThemeMode;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfButton = System.Windows.Controls.Button;
 using WpfCursors = System.Windows.Input.Cursors;
@@ -41,6 +42,8 @@ public sealed class SettingsStudioWindow : Window
     private const int DWMWCP_ROUND = 2;
     private const int SM_CXSIZEFRAME = 32;
     private const int SM_CXPADDEDBORDER = 92;
+    private const int WM_SETTINGCHANGE = 0x001A;
+    private const int WM_THEMECHANGED = 0x031A;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
@@ -61,6 +64,9 @@ public sealed class SettingsStudioWindow : Window
     private readonly SceneCoordinator _coordinator;
     private readonly GlobalHotkeyManager _hotkeyManager;
     private readonly StudioSettingsWriter _writer;
+    private readonly StudioPalette _palette;
+    private HwndSource? _hwndSource;
+    private bool _appliedIsLight;
 
     private readonly Border[] _navItemBorders = new Border[NavItems.Length];
     private readonly Path[] _navItemIcons = new Path[NavItems.Length];
@@ -95,6 +101,8 @@ public sealed class SettingsStudioWindow : Window
 
         _appliedScene = _coordinator.CurrentScene;
         _latestHotkeys = _hotkeyManager.GetStatuses();
+        _appliedIsLight = SillTheme.IsLight(_appliedScene.Settings.Appearance, _appliedScene.Environment, ThemeSurface.Studio);
+        _palette = StudioPalette.CreateForCurrentThread(_appliedIsLight);
 
         _writer = new StudioSettingsWriter(
             _coordinator,
@@ -160,6 +168,58 @@ public sealed class SettingsStudioWindow : Window
     }
 
     public StudioInitialTab SelectedTab => _selectedTab;
+    public bool IsLightTheme => _appliedIsLight;
+
+    public void ApplyTheme(bool isLight)
+    {
+        _appliedIsLight = isLight;
+        _palette.ApplyTheme(isLight);
+
+        // Refresh nav item stroke/background bindings and footer status dot
+        for (int i = 0; i < NavItems.Length; i++)
+        {
+            StyleNavItem(i, (int)_selectedTab == i, hovered: false);
+        }
+        UpdateFooterStatus(_appliedScene);
+
+        // Invalidate custom OnRender controls across shell and all constructed pages (even collapsed tabs)
+        InvalidateVisualTreeRecursive(this);
+        for (int i = 0; i < _pages.Length; i++)
+        {
+            if (_pages[i] is IStudioPage page)
+            {
+                InvalidateVisualTreeRecursive(page.RootElement);
+            }
+        }
+
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            ApplyWindowDwmThemeAttributes(hwnd, isLight);
+        }
+    }
+
+    private static void InvalidateVisualTreeRecursive(DependencyObject? root)
+    {
+        if (root is null)
+        {
+            return;
+        }
+
+        if (root is UIElement uie)
+        {
+            uie.InvalidateVisual();
+        }
+
+        if (root is Visual || root is System.Windows.Media.Media3D.Visual3D)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                InvalidateVisualTreeRecursive(VisualTreeHelper.GetChild(root, i));
+            }
+        }
+    }
 
     public void SelectTab(StudioInitialTab tab)
     {
@@ -199,6 +259,12 @@ public sealed class SettingsStudioWindow : Window
             return;
         }
         _bindingsDisposed = true;
+
+        if (_hwndSource is not null)
+        {
+            _hwndSource.RemoveHook(OnWindowMessageHook);
+            _hwndSource = null;
+        }
 
         SourceInitialized -= OnWindowSourceInitialized;
         StateChanged -= OnWindowStateChanged;
@@ -506,7 +572,9 @@ public sealed class SettingsStudioWindow : Window
             border.Background = isClose
                 ? WinShunStudioTokens.CaptionCloseHoverBrush
                 : WinShunStudioTokens.RowHoverBrush;
-            path.Stroke = WinShunStudioTokens.PrimaryTextBrush;
+            path.Stroke = isClose
+                ? WinShunStudioTokens.CaptionCloseHoverForegroundBrush
+                : WinShunStudioTokens.PrimaryTextBrush;
         };
         btn.MouseLeave += (_, _) =>
         {
@@ -541,13 +609,35 @@ public sealed class SettingsStudioWindow : Window
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != IntPtr.Zero)
         {
-            int dark = 1;
-            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+            _hwndSource = HwndSource.FromHwnd(hwnd);
+            _hwndSource?.AddHook(OnWindowMessageHook);
+
             int corner = DWMWCP_ROUND;
             DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
-            int borderColorRef = 0x00342B2B; // COLORREF 0x00BBGGRR for #2B2B34
-            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColorRef, sizeof(int));
+            ApplyWindowDwmThemeAttributes(hwnd, _appliedIsLight);
         }
+    }
+
+    private static void ApplyWindowDwmThemeAttributes(IntPtr hwnd, bool isLight)
+    {
+        int dark = isLight ? 0 : 1;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+        int borderColorRef = isLight ? 0x00DFD8D5 : 0x00342B2B;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColorRef, sizeof(int));
+    }
+
+    private IntPtr OnWindowMessageHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (!_bindingsDisposed && (msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED))
+        {
+            OverlayScene latest = _coordinator.CurrentScene;
+            bool shouldBeLight = SillTheme.IsLight(latest.Settings.Appearance, latest.Environment, ThemeSurface.Studio);
+            if (shouldBeLight != _appliedIsLight)
+            {
+                ApplyTheme(shouldBeLight);
+            }
+        }
+        return IntPtr.Zero;
     }
 
     private void OnWindowStateChanged(object? sender, EventArgs e)
@@ -706,6 +796,13 @@ public sealed class SettingsStudioWindow : Window
         }
 
         _appliedScene = next;
+
+        bool nextIsLight = SillTheme.IsLight(next.Settings.Appearance, next.Environment, ThemeSurface.Studio);
+        if (nextIsLight != _appliedIsLight)
+        {
+            ApplyTheme(nextIsLight);
+        }
+
         UpdateFooterStatus(next);
 
         if (dirty == StudioDirtyFlags.None)
@@ -760,18 +857,24 @@ public sealed class SettingsStudioWindow : Window
     {
         try
         {
-            using System.Drawing.Bitmap bmp = SillVectorIconFactory.RenderVectorBitmap(48, dimmed: false);
-            using var ms = new System.IO.MemoryStream();
-            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-            ms.Position = 0;
-
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.StreamSource = ms;
-            image.EndInit();
-            image.Freeze();
-            return image;
+            byte[] icoBytes = SillIconPackager.BuildMultiSizeIcoBytes();
+            using var ms = new System.IO.MemoryStream(icoBytes, writable: false);
+            var decoder = new IconBitmapDecoder(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            BitmapFrame? best = null;
+            foreach (BitmapFrame frame in decoder.Frames)
+            {
+                if (frame.PixelWidth == 32)
+                {
+                    best = frame;
+                    break;
+                }
+                best ??= frame;
+            }
+            if (best is not null && best.CanFreeze)
+            {
+                best.Freeze();
+            }
+            return best;
         }
         catch
         {

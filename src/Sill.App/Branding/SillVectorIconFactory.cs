@@ -1,10 +1,15 @@
 #nullable enable
 using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using Vortice.DCommon;
+using Vortice.Direct2D1;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+using Vortice.WIC;
 
 namespace Sill.App.Branding;
 
@@ -27,8 +32,9 @@ public sealed class SafeIconHandle : SafeHandleZeroOrMinusOneIsInvalid
 }
 
 /// <summary>
-/// Renders crisp DPI-scaled programmatic vector icons featuring Sill's signature
-/// bottom-anchored Liquid Glass tab motif with zero GDI handle leaks.
+/// Renders crisp DPI-scaled vector icons for Sill Product Icon Candidate #1 using Direct2D1 + WIC
+/// premultiplied software rasterization (analytical radial glow, zero GDI+ edge fringing, and
+/// exact integer pixel-hinted soundbar columns at small/intermediate tray sizes).
 /// </summary>
 public static class SillVectorIconFactory
 {
@@ -46,146 +52,337 @@ public static class SillVectorIconFactory
 
     public static Bitmap RenderVectorBitmap(int size, bool dimmed = false)
     {
-        var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
-        using Graphics g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        g.CompositingQuality = CompositingQuality.HighQuality;
-        g.Clear(Color.Transparent);
+        int clampedSize = Math.Clamp(size, 12, 512);
+        SillIconLayout l = SillIconGeometry.Resolve(clampedSize);
+        SillIconPalette pal = SillIconPalette.ForState(dimmed);
 
-        float s = size / 32f;
-        float pad = 1.5f * s;
-        float frameSize = size - 2f * pad;
-        float outerRadius = 7.5f * s;
+        using ID2D1Factory1 d2dFactory = D2D1.D2D1CreateFactory<ID2D1Factory1>();
+        using var wicFactory = new IWICImagingFactory();
+        using IWICBitmap wicBitmap = wicFactory.CreateBitmap(
+            (uint)clampedSize,
+            (uint)clampedSize,
+            Vortice.WIC.PixelFormat.Format32bppPBGRA,
+            BitmapCreateCacheOption.CacheOnLoad);
 
-        // 1. Outer smoky dark glass monitor frame
-        using (GraphicsPath outerPath = CreateRoundedRect(pad, pad, frameSize, frameSize, outerRadius))
+        var rtProps = new RenderTargetProperties(
+            RenderTargetType.Software,
+            new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+            96f,
+            96f,
+            RenderTargetUsage.None,
+            FeatureLevel.Default);
+
+        using ID2D1RenderTarget rt = d2dFactory.CreateWicBitmapRenderTarget(wicBitmap, rtProps);
+        rt.BeginDraw();
+        rt.AntialiasMode = AntialiasMode.PerPrimitive;
+        rt.Clear(new Color4(0f, 0f, 0f, 0f));
+
+        float cx = clampedSize * 0.5f;
+        var baseRound = new RoundedRectangle
         {
-            using var bgBrush = new LinearGradientBrush(
-                new PointF(0, pad),
-                new PointF(0, pad + frameSize),
-                dimmed ? Color.FromArgb(220, 30, 31, 36) : Color.FromArgb(245, 28, 30, 38),
-                dimmed ? Color.FromArgb(230, 18, 19, 22) : Color.FromArgb(252, 14, 15, 20));
-            g.FillPath(bgBrush, outerPath);
+            Rect = new Rect(l.BaseLeft, l.BaseTop, l.BaseWidth, l.BaseHeight),
+            RadiusX = l.BaseRadius,
+            RadiusY = l.BaseRadius
+        };
 
-            using var rimPen = new Pen(
-                dimmed ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(72, 255, 255, 255),
-                Math.Max(1f, 1.0f * s));
-            g.DrawPath(rimPen, outerPath);
-
-            // Clip interior to monitor frame so the bottom Sill tab anchors flush at the bezel!
-            g.SetClip(outerPath, CombineMode.Intersect);
-
-            // Subtle ambient glow above the bottom sill
-            if (!dimmed)
+        // 1. Squircle dark slate-indigo base
+        using (ID2D1GradientStopCollection baseStops = rt.CreateGradientStopCollection(new[]
+        {
+            new GradientStop { Position = 0f, Color = ToColor4(pal.BaseTopArgb) },
+            new GradientStop { Position = 1f, Color = ToColor4(pal.BaseBottomArgb) }
+        }))
+        using (ID2D1LinearGradientBrush baseBrush = rt.CreateLinearGradientBrush(
+            new LinearGradientBrushProperties
             {
-                using var glowPath = new GraphicsPath();
-                RectangleF glowRect = new(5f * s, 14f * s, 22f * s, 18f * s);
-                glowPath.AddEllipse(glowRect);
-                using var glowBrush = new PathGradientBrush(glowPath)
+                StartPoint = new Vector2(cx, l.BaseTop),
+                EndPoint = new Vector2(cx, l.BaseBottom)
+            },
+            baseStops))
+        {
+            rt.FillRoundedRectangle(baseRound, baseBrush);
+        }
+
+        // Clip interior to squircle base so both the outer rim and the flush-bottom Sill tab anchor cleanly
+        using ID2D1RoundedRectangleGeometry clipGeom = d2dFactory.CreateRoundedRectangleGeometry(baseRound);
+        using ID2D1Layer clipLayer = rt.CreateLayer(null);
+        var layerParams = new LayerParameters
+        {
+            ContentBounds = baseRound.Rect,
+            GeometricMask = clipGeom,
+            MaskAntialiasMode = AntialiasMode.PerPrimitive,
+            MaskTransform = Matrix3x2.Identity,
+            Opacity = 1f
+        };
+        rt.PushLayer(layerParams, clipLayer);
+        try
+        {
+            // 2. Subtle light outer rim drawn BEFORE the flush-bottom sill tab so the cyan sill reaches
+            //    the bottom edge cleanly with zero grey rim line cutting across the bottom tab!
+            float rimHalf = l.OuterRimWidth * 0.5f;
+            var rimRound = new RoundedRectangle
+            {
+                Rect = new Rect(
+                    l.BaseLeft + rimHalf,
+                    l.BaseTop + rimHalf,
+                    Math.Max(2f, l.BaseWidth - l.OuterRimWidth),
+                    Math.Max(2f, l.BaseHeight - l.OuterRimWidth)),
+                RadiusX = Math.Max(0.8f, l.BaseRadius - rimHalf),
+                RadiusY = Math.Max(0.8f, l.BaseRadius - rimHalf)
+            };
+
+            using (ID2D1GradientStopCollection rimStops = rt.CreateGradientStopCollection(new[]
+            {
+                new GradientStop { Position = 0f, Color = ToColor4(pal.OuterRimTopArgb) },
+                new GradientStop { Position = 1f, Color = ToColor4(pal.OuterRimBottomArgb) }
+            }))
+            using (ID2D1LinearGradientBrush rimBrush = rt.CreateLinearGradientBrush(
+                new LinearGradientBrushProperties
                 {
-                    CenterColor = Color.FromArgb(56, 125, 211, 252),
-                    SurroundColors = new[] { Color.FromArgb(0, 125, 211, 252) }
-                };
-                g.FillPath(glowBrush, glowPath);
-            }
-
-            // 2. Signature Flush-Bottom Liquid Glass Tab (Candidate A motif!)
-            float tabLeft = 5.5f * s;
-            float tabWidth = size - 2f * tabLeft;
-            float tabHeight = 10.5f * s;
-            float tabTop = pad + frameSize - tabHeight;
-            float tabTopRadius = 4.5f * s;
-
-            using GraphicsPath tabFillPath = CreateTopRoundedTab(tabLeft, tabTop, tabWidth, tabHeight + 2f * s, tabTopRadius);
-            using var tabBrush = new LinearGradientBrush(
-                new PointF(0, tabTop),
-                new PointF(0, tabTop + tabHeight),
-                dimmed ? Color.FromArgb(140, 68, 72, 82) : Color.FromArgb(215, 76, 132, 178),
-                dimmed ? Color.FromArgb(165, 36, 38, 44) : Color.FromArgb(230, 34, 58, 86));
-            g.FillPath(tabBrush, tabFillPath);
-
-            // Open 3-edge specular hairline along top arch & sides (no bottom border!)
-            using GraphicsPath openRimPath = CreateOpenTopArchPath(tabLeft, tabTop, tabWidth, tabHeight, tabTopRadius);
-            using var openRimBrush = new LinearGradientBrush(
-                new PointF(0, tabTop),
-                new PointF(0, tabTop + tabHeight),
-                dimmed ? Color.FromArgb(95, 220, 225, 235) : Color.FromArgb(230, 232, 248, 255),
-                Color.FromArgb(18, 232, 248, 255));
-            using var openRimPen = new Pen(openRimBrush, Math.Max(1f, 1.15f * s));
-            g.DrawPath(openRimPen, openRimPath);
-
-            // Crisp symmetric lyric/waveform bars inside the glass tab + subtle horizon line above
-            Color barColor = dimmed
-                ? Color.FromArgb(135, 200, 204, 212)
-                : Color.FromArgb(245, 244, 248, 255);
-            using var barBrush = new SolidBrush(barColor);
-
-            float centerX = size * 0.5f;
-            float barCenterY = tabTop + tabHeight * 0.52f;
-            float barW = Math.Max(1.4f, 1.8f * s);
-            float barGap = 3.4f * s;
-            float[] barHeights = { 3.0f * s, 5.2f * s, 3.6f * s };
-
-            for (int i = 0; i < barHeights.Length; i++)
+                    StartPoint = new Vector2(cx, l.BaseTop),
+                    EndPoint = new Vector2(cx, l.BaseBottom)
+                },
+                rimStops))
             {
-                float bx = centerX + (i - 1) * barGap - barW * 0.5f;
-                float bh = barHeights[i];
-                float by = barCenterY - bh * 0.5f;
-                using GraphicsPath barPath = CreateRoundedRect(bx, by, barW, bh, barW * 0.5f);
-                g.FillPath(barBrush, barPath);
+                rt.DrawRoundedRectangle(rimRound, rimBrush, l.OuterRimWidth);
             }
 
-            // Subtle minimal lyric cadence line floating calmly in upper dark space
-            using var upperLineBrush = new SolidBrush(
-                dimmed ? Color.FromArgb(60, 180, 184, 194) : Color.FromArgb(115, 226, 232, 240));
-            using GraphicsPath upperPill = CreateRoundedRect(9.5f * s, 10.0f * s, 13.0f * s, 2.1f * s, 1.05f * s);
-            g.FillPath(upperLineBrush, upperPill);
+            // 3. Analytical symmetric cyan ambient glow above the bottom sill tab (>= 28px only so 16-24px stay crisp)
+            if (!dimmed && pal.GlowCenterArgb != 0u && clampedSize >= 28)
+            {
+                float s = clampedSize / 32f;
+                Vector2 glowCenter = new(cx, l.TabTop + 2.5f * s);
+                float rx = l.BaseWidth * 0.42f;
+                float ry = l.TabHeight * 0.68f;
+                using ID2D1GradientStopCollection glowStops = rt.CreateGradientStopCollection(new[]
+                {
+                    new GradientStop { Position = 0f, Color = ToColor4(pal.GlowCenterArgb) },
+                    new GradientStop { Position = 1f, Color = new Color4(125f / 255f, 211f / 255f, 252f / 255f, 0f) }
+                });
+                using ID2D1RadialGradientBrush glowBrush = rt.CreateRadialGradientBrush(
+                    new RadialGradientBrushProperties
+                    {
+                        Center = glowCenter,
+                        GradientOriginOffset = Vector2.Zero,
+                        RadiusX = rx,
+                        RadiusY = ry
+                    },
+                    glowStops);
+                rt.FillEllipse(new Ellipse(glowCenter, rx, ry), glowBrush);
+            }
 
-            g.ResetClip();
+            // 4. Flush-bottom luminous cyan Liquid Glass sill tab
+            float bleed = Math.Max(2f, clampedSize * 0.10f);
+            using (ID2D1PathGeometry tabGeom = CreateTopRoundedTabGeometry(
+                d2dFactory,
+                l.TabLeft,
+                l.TabTop,
+                l.TabWidth,
+                l.TabHeight + bleed,
+                l.TabTopRadius,
+                closed: true))
+            using (ID2D1GradientStopCollection tabStops = rt.CreateGradientStopCollection(new[]
+            {
+                new GradientStop { Position = 0f, Color = ToColor4(pal.SillTabTopArgb) },
+                new GradientStop { Position = 1f, Color = ToColor4(pal.SillTabBottomArgb) }
+            }))
+            using (ID2D1LinearGradientBrush tabBrush = rt.CreateLinearGradientBrush(
+                new LinearGradientBrushProperties
+                {
+                    StartPoint = new Vector2(cx, l.TabTop),
+                    EndPoint = new Vector2(cx, l.BaseBottom)
+                },
+                tabStops))
+            {
+                rt.FillGeometry(tabGeom, tabBrush);
+            }
+
+            // 5. Open 3-edge white specular arch along top & sides (at 16px, fade side strokes early so top rim stays clean)
+            float archHalf = l.ArchStrokeWidth * 0.5f;
+            uint topArchArgb = clampedSize <= 16 && !dimmed ? 0xBDFFFFFFu : pal.OpenArchTopArgb;
+            uint botArchArgb = clampedSize <= 16 ? (pal.OpenArchBottomArgb & 0x00FFFFFFu) : pal.OpenArchBottomArgb;
+            float fadeStopPos = clampedSize <= 16 ? 0.38f : 1.0f;
+
+            using (ID2D1PathGeometry archGeom = CreateTopRoundedTabGeometry(
+                d2dFactory,
+                l.TabLeft + archHalf,
+                l.TabTop + archHalf,
+                Math.Max(2f, l.TabWidth - l.ArchStrokeWidth),
+                l.TabHeight + bleed,
+                Math.Max(0.8f, l.TabTopRadius - archHalf),
+                closed: false))
+            using (ID2D1GradientStopCollection archStops = rt.CreateGradientStopCollection(new[]
+            {
+                new GradientStop { Position = 0f, Color = ToColor4(topArchArgb) },
+                new GradientStop { Position = fadeStopPos, Color = ToColor4(botArchArgb) }
+            }))
+            using (ID2D1LinearGradientBrush archBrush = rt.CreateLinearGradientBrush(
+                new LinearGradientBrushProperties
+                {
+                    StartPoint = new Vector2(cx, l.TabTop),
+                    EndPoint = new Vector2(cx, l.BaseBottom)
+                },
+                archStops))
+            {
+                rt.DrawGeometry(archGeom, archBrush, l.ArchStrokeWidth);
+            }
+
+            // 6. 3 strictly symmetric [short, tall, short] deep-navy soundbars (fully opaque on small/intermediate sizes)
+            uint barArgb = (!dimmed && clampedSize < 64) ? (pal.BarArgb | 0xFF000000u) : pal.BarArgb;
+            using (ID2D1SolidColorBrush barBrush = rt.CreateSolidColorBrush(ToColor4(barArgb)))
+            {
+                ReadOnlySpan<SillIconBarSpec> bars = stackalloc SillIconBarSpec[]
+                {
+                    l.LeftBar,
+                    l.CenterBar,
+                    l.RightBar
+                };
+
+                if (l.PixelHintedBars)
+                {
+                    AntialiasMode prevAa = rt.AntialiasMode;
+                    rt.AntialiasMode = AntialiasMode.Aliased;
+                    try
+                    {
+                        for (int i = 0; i < bars.Length; i++)
+                        {
+                            SillIconBarSpec b = bars[i];
+                            float bx = MathF.Round(b.X);
+                            float by = MathF.Round(b.Y);
+                            float bw = MathF.Max(1f, MathF.Round(b.Width));
+                            float bh = MathF.Max(1f, MathF.Round(b.Height));
+                            rt.FillRectangle(new Rect(bx, by, bw, bh), barBrush);
+                        }
+                    }
+                    finally
+                    {
+                        rt.AntialiasMode = prevAa;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < bars.Length; i++)
+                    {
+                        SillIconBarSpec b = bars[i];
+                        rt.FillRoundedRectangle(
+                            new RoundedRectangle
+                            {
+                                Rect = new Rect(b.X, b.Y, b.Width, b.Height),
+                                RadiusX = b.CornerRadius,
+                                RadiusY = b.CornerRadius
+                            },
+                            barBrush);
+                    }
+                }
+            }
         }
-
-        return bmp;
-    }
-
-    private static GraphicsPath CreateRoundedRect(float x, float y, float w, float h, float r)
-    {
-        var path = new GraphicsPath();
-        float d = Math.Min(Math.Min(w, h), r * 2f);
-        if (d <= 0.01f)
+        finally
         {
-            path.AddRectangle(new RectangleF(x, y, w, h));
-            return path;
+            rt.PopLayer();
         }
 
-        path.AddArc(x, y, d, d, 180, 90);
-        path.AddArc(x + w - d, y, d, d, 270, 90);
-        path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-        path.AddArc(x, y + h - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
+        rt.EndDraw().CheckError();
+
+        // Convert premultiplied PBGRA from WIC into straight Format32bppArgb for Win32 .ico DIBs & GetHicon()
+        int stride = clampedSize * 4;
+        byte[] pbgra = new byte[stride * clampedSize];
+        wicBitmap.CopyPixels((uint)stride, pbgra);
+
+        // Enforce exact 0-LSB bilateral symmetry in premultiplied space (eliminates D2D clockwise Bezier 1/32px bias)
+        int halfW = clampedSize / 2;
+        for (int y = 0; y < clampedSize; y++)
+        {
+            int rowOff = y * stride;
+            for (int x = 0; x < halfW; x++)
+            {
+                int li = rowOff + x * 4;
+                int ri = rowOff + (clampedSize - 1 - x) * 4;
+                for (int c = 0; c < 4; c++)
+                {
+                    byte avg = (byte)((pbgra[li + c] + pbgra[ri + c] + 1) >> 1);
+                    pbgra[li + c] = avg;
+                    pbgra[ri + c] = avg;
+                }
+            }
+        }
+
+        for (int i = 0; i < pbgra.Length; i += 4)
+        {
+            byte a = pbgra[i + 3];
+            if (a == 0)
+            {
+                pbgra[i] = 0;
+                pbgra[i + 1] = 0;
+                pbgra[i + 2] = 0;
+            }
+            else if (a < 255)
+            {
+                pbgra[i] = (byte)Math.Min(255, (pbgra[i] * 255 + (a >> 1)) / a);
+                pbgra[i + 1] = (byte)Math.Min(255, (pbgra[i + 1] * 255 + (a >> 1)) / a);
+                pbgra[i + 2] = (byte)Math.Min(255, (pbgra[i + 2] * 255 + (a >> 1)) / a);
+            }
+        }
+
+        var outBmp = new Bitmap(clampedSize, clampedSize, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        outBmp.SetResolution(96f, 96f);
+        BitmapData locked = outBmp.LockBits(
+            new System.Drawing.Rectangle(0, 0, clampedSize, clampedSize),
+            ImageLockMode.WriteOnly,
+            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            for (int y = 0; y < clampedSize; y++)
+            {
+                Marshal.Copy(pbgra, y * stride, IntPtr.Add(locked.Scan0, y * locked.Stride), stride);
+            }
+        }
+        finally
+        {
+            outBmp.UnlockBits(locked);
+        }
+
+        return outBmp;
     }
 
-    private static GraphicsPath CreateTopRoundedTab(float x, float y, float w, float h, float topRadius)
+    private static ID2D1PathGeometry CreateTopRoundedTabGeometry(
+        ID2D1Factory factory,
+        float x,
+        float y,
+        float w,
+        float h,
+        float topRadius,
+        bool closed)
     {
-        var path = new GraphicsPath();
-        float d = Math.Min(Math.Min(w, h), topRadius * 2f);
-        path.AddArc(x, y, d, d, 180, 90);
-        path.AddArc(x + w - d, y, d, d, 270, 90);
-        path.AddLine(x + w, y + d * 0.5f, x + w, y + h);
-        path.AddLine(x + w, y + h, x, y + h);
-        path.CloseFigure();
-        return path;
+        float rad = Math.Clamp(topRadius, 0.5f, Math.Min(w * 0.5f, h));
+        ID2D1PathGeometry geom = factory.CreatePathGeometry();
+        using ID2D1GeometrySink sink = geom.Open();
+        sink.BeginFigure(new Vector2(x, y + h), closed ? FigureBegin.Filled : FigureBegin.Hollow);
+        sink.AddLine(new Vector2(x, y + rad));
+        sink.AddArc(new ArcSegment
+        {
+            Point = new Vector2(x + rad, y),
+            Size = new Vortice.Mathematics.Size(rad, rad),
+            RotationAngle = 0f,
+            SweepDirection = SweepDirection.Clockwise,
+            ArcSize = ArcSize.Small
+        });
+        sink.AddLine(new Vector2(x + w - rad, y));
+        sink.AddArc(new ArcSegment
+        {
+            Point = new Vector2(x + w, y + rad),
+            Size = new Vortice.Mathematics.Size(rad, rad),
+            RotationAngle = 0f,
+            SweepDirection = SweepDirection.Clockwise,
+            ArcSize = ArcSize.Small
+        });
+        sink.AddLine(new Vector2(x + w, y + h));
+        sink.EndFigure(closed ? FigureEnd.Closed : FigureEnd.Open);
+        sink.Close();
+        return geom;
     }
 
-    private static GraphicsPath CreateOpenTopArchPath(float x, float y, float w, float h, float topRadius)
-    {
-        var path = new GraphicsPath();
-        float d = Math.Min(Math.Min(w, h), topRadius * 2f);
-        path.AddLine(x, y + h, x, y + d * 0.5f);
-        path.AddArc(x, y, d, d, 180, 90);
-        path.AddArc(x + w - d, y, d, d, 270, 90);
-        path.AddLine(x + w, y + d * 0.5f, x + w, y + h);
-        return path;
-    }
+    private static Color4 ToColor4(uint argb) => new(
+        ((argb >> 16) & 0xFF) / 255f,
+        ((argb >> 8) & 0xFF) / 255f,
+        (argb & 0xFF) / 255f,
+        ((argb >> 24) & 0xFF) / 255f);
 }

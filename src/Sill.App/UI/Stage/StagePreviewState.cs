@@ -16,6 +16,9 @@ public sealed record StagePreviewState(
     GlassShape StoredShape,
     GlassShape EffectiveShape,
     VanishStyle EffectiveVanish,
+    bool IsLightIsland,
+    bool IsLightDesktop,
+    bool IsLightTaskbar,
     int ScalePercent,
     int GlassOpacityPercent,
     bool GlassBlurEnabled,
@@ -28,7 +31,6 @@ public sealed record StagePreviewState(
     int MaxIslandWidthDip,
     bool KaraokeEnabled,
     bool KaraokeFloat,
-    bool FloatingLocked,
     double FloatingNormalizedX,
     double FloatingNormalizedY,
     bool EvadeActive,
@@ -44,7 +46,7 @@ public sealed record StagePreviewState(
     {
         int scale = Math.Clamp(overrides?.ScalePercent ?? appearance.ScalePercent, 85, 160);
         int glassPct = Math.Clamp(
-            overrides?.GlassOpacityPercent ?? WinShunStudioTokens.ArgbToOpacityPercent(appearance.GlassTintArgb),
+            overrides?.GlassOpacityPercent ?? SillTheme.GlassOpacityPercent(appearance.GlassTintArgb),
             0,
             100);
         int maxWidth = Math.Clamp(overrides?.MaxIslandWidthDip ?? appearance.MaxIslandWidthDip, 320, 720);
@@ -54,6 +56,17 @@ public sealed record StagePreviewState(
         double ny = MiniStageMath.Clamp01(
             overrides?.DragNormalizedY ?? appearance.FloatingNormalizedY ?? AppearanceSettings.DefaultFloatingNormalizedY);
 
+        bool isLightIsland = SillTheme.IsLight(appearance, environment, ThemeSurface.Island);
+        bool isLightDesktop = appearance.Theme == ThemeMode.System
+            ? environment.AppsUseLightTheme
+            : isLightIsland;
+        bool isLightTaskbar = appearance.Theme switch
+        {
+            ThemeMode.Light => true,
+            ThemeMode.Dark => false,
+            _ => environment.SystemUsesLightTheme
+        };
+
         (StageTaskbarEdge tbEdge, double tbThick) = MiniStageMath.DetectTaskbarCue(environment.TargetMonitor);
 
         return new StagePreviewState(
@@ -61,6 +74,9 @@ public sealed record StagePreviewState(
             StoredShape: appearance.Shape,
             EffectiveShape: MiniStageMath.ResolveEffectiveShape(appearance),
             EffectiveVanish: MiniStageMath.ResolveEffectiveVanish(appearance),
+            IsLightIsland: isLightIsland,
+            IsLightDesktop: isLightDesktop,
+            IsLightTaskbar: isLightTaskbar,
             ScalePercent: scale,
             GlassOpacityPercent: glassPct,
             GlassBlurEnabled: appearance.GlassBlurEnabled && environment.TransparencyEffectsAllowed,
@@ -73,7 +89,6 @@ public sealed record StagePreviewState(
             MaxIslandWidthDip: maxWidth,
             KaraokeEnabled: appearance.KaraokeEnabled && !appearance.ShowTrackInfoOnly,
             KaraokeFloat: appearance.KaraokeFloat,
-            FloatingLocked: appearance.FloatingLocked,
             FloatingNormalizedX: nx,
             FloatingNormalizedY: ny,
             EvadeActive: MiniStageMath.IsHoverEvadeActive(appearance, behavior),

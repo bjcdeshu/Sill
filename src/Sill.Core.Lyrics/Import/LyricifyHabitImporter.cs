@@ -135,6 +135,11 @@ public sealed class LyricifyHabitImporter : IHabitImporter
 
             AppSettings currentSettings = baseline.Settings;
             AppearanceSettings appearance = currentSettings.Appearance;
+            if ((baseline.SchemaVersion < UserState.CurrentSchemaVersion || baseline.Revision == 0) &&
+                appearance.GlassTintArgb == AppearanceSettings.LegacyDefaultGlassTintArgb)
+            {
+                appearance = appearance with { GlassTintArgb = AppearanceSettings.DefaultGlassTintArgb };
+            }
             BehaviorSettings behavior = currentSettings.Behavior;
             MediaSettings media = currentSettings.Media;
             LyricSettings lyrics = currentSettings.Lyrics;
@@ -220,7 +225,7 @@ public sealed class LyricifyHabitImporter : IHabitImporter
                 Hotkeys: hotkeys);
 
             var proposedState = new UserState(
-                SchemaVersion: baseline.SchemaVersion,
+                SchemaVersion: Math.Max(baseline.SchemaVersion, UserState.CurrentSchemaVersion),
                 Revision: baseline.Revision,
                 Settings: proposedSettings,
                 TrackOverrides: trackOverrides,

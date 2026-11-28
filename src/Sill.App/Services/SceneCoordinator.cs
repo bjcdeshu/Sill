@@ -68,6 +68,7 @@ public sealed class SceneCoordinator : IDisposable
     private IDisposable? _pauseHideTimer;
     private IDisposable? _toastExpiryTimer;
     private CancellationTokenSource? _lyricsCts;
+    private Func<AppearanceSettings, AppearanceSettings>? _transientAppearanceMutator;
     private OverlayScene? _latestScene;
     private bool _lastSpectrumActive;
     private int _lastSpectrumBands = -1;
@@ -362,9 +363,10 @@ public sealed class SceneCoordinator : IDisposable
                 break;
 
             case AppCommandKind.ToggleFloatingLock:
+                // Manual floating lock is retired in v0.3.0 (unified Ctrl summon + drag); keep command no-op safe.
                 await UpdateSettingsAsync(s => s with
                 {
-                    Appearance = s.Appearance with { FloatingLocked = !s.Appearance.FloatingLocked }
+                    Appearance = s.Appearance with { FloatingLocked = false }
                 }, cancel).ConfigureAwait(false);
                 break;
 
@@ -402,6 +404,33 @@ public sealed class SceneCoordinator : IDisposable
         }
     }
 
+    /// <summary>
+    /// Applies or clears an in-memory transient appearance override (e.g. live Tray Flyout glass opacity drag)
+    /// without triggering disk fsyncs until the final value is committed via <see cref="UpdateSettingsAsync"/>.
+    /// </summary>
+    public void SetTransientAppearance(Func<AppearanceSettings, AppearanceSettings>? previewMutator)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        bool changed = false;
+        lock (_stateLock)
+        {
+            if (!ReferenceEquals(_transientAppearanceMutator, previewMutator))
+            {
+                _transientAppearanceMutator = previewMutator;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            PublishSceneAndSyncSpectrum();
+        }
+    }
+
     public async Task<AppSettings> UpdateSettingsAsync(Func<AppSettings, AppSettings> mutator, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(mutator);
@@ -416,19 +445,20 @@ public sealed class SceneCoordinator : IDisposable
             while (true)
             {
                 UserState current = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
-                previousSettings = current.Settings;
+                UserState normalizedCurrent = UpgradeAndSanitizeState(current);
+                previousSettings = normalizedCurrent.Settings;
                 AppSettings updatedSettings = SanitizeSettings(mutator(previousSettings));
-                UserState nextState = current with { Settings = updatedSettings };
+                UserState nextState = normalizedCurrent with { Settings = updatedSettings };
 
                 if (await _stateStore.TryCommitAsync(current.Revision, nextState, cancel).ConfigureAwait(false))
                 {
                     UserState persisted = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
                     lock (_stateLock)
                     {
-                        _userState = persisted;
+                        _userState = UpgradeAndSanitizeState(persisted);
                         RearmPauseTimersNoLock();
                     }
-                    committedSettings = persisted.Settings;
+                    committedSettings = _userState.Settings;
                     break;
                 }
             }
@@ -627,7 +657,8 @@ public sealed class SceneCoordinator : IDisposable
                     return new LyricifyImportOutcome(false, selected.DisplayLabel, 0, Array.Empty<string>(), Array.Empty<string>(), "已存在本地配置，跳过自动导入。");
                 }
 
-                preview = await _habitImporter.BuildPreviewAsync(selected, baseline, cancel).ConfigureAwait(false);
+                UserState sanitizedBaseline = UpgradeAndSanitizeState(baseline);
+                preview = await _habitImporter.BuildPreviewAsync(selected, sanitizedBaseline, cancel).ConfigureAwait(false);
                 catalogIncomplete = string.IsNullOrWhiteSpace(preview.Fingerprint) ||
                     preview.Warnings.Any(w => w.StartsWith("[CATALOG_INCOMPLETE]", StringComparison.Ordinal));
 
@@ -698,7 +729,8 @@ public sealed class SceneCoordinator : IDisposable
 
                 UserState nextState = preview.ProposedState with
                 {
-                    Settings = proposedSettings,
+                    SchemaVersion = Math.Max(preview.ProposedState.SchemaVersion, UserState.CurrentSchemaVersion),
+                    Settings = SanitizeSettings(proposedSettings),
                     TrackOverrides = proposedOverrides,
                     AppliedImportFingerprints = fingerprints
                 };
@@ -708,9 +740,9 @@ public sealed class SceneCoordinator : IDisposable
                     UserState persisted = await _stateStore.ReadAsync(cancel).ConfigureAwait(false);
                     lock (_stateLock)
                     {
-                        _userState = persisted;
+                        _userState = UpgradeAndSanitizeState(persisted);
                     }
-                    committedSettings = persisted.Settings;
+                    committedSettings = _userState.Settings;
                 }
             }
             finally
@@ -1239,6 +1271,19 @@ public sealed class SceneCoordinator : IDisposable
     {
         long nowQpc = _timeSource.GetTimestamp();
         AppSettings settings = _userState.Settings;
+        if (_transientAppearanceMutator is not null)
+        {
+            try
+            {
+                settings = SanitizeSettings(settings with
+                {
+                    Appearance = _transientAppearanceMutator(settings.Appearance)
+                });
+            }
+            catch
+            {
+            }
+        }
         SuppressionFlags suppression = SuppressionFlags.None;
 
         if (_manualHidden)
@@ -1557,6 +1602,9 @@ public sealed class SceneCoordinator : IDisposable
         IslandDockMode dockMode = Enum.IsDefined(settings.Appearance.DockMode)
             ? settings.Appearance.DockMode
             : IslandDockMode.Bottom;
+        ThemeMode theme = Enum.IsDefined(settings.Appearance.Theme)
+            ? settings.Appearance.Theme
+            : ThemeMode.System;
         double? floatX = settings.Appearance.FloatingNormalizedX is double fx && !double.IsNaN(fx) && !double.IsInfinity(fx)
             ? Math.Clamp(fx, 0.0, 1.0)
             : null;
@@ -1571,6 +1619,8 @@ public sealed class SceneCoordinator : IDisposable
                 Shape = shape,
                 Vanish = vanish,
                 DockMode = dockMode,
+                Theme = theme,
+                FloatingLocked = false,
                 FloatingNormalizedX = floatX,
                 FloatingNormalizedY = floatY,
                 ScalePercent = Math.Clamp(settings.Appearance.ScalePercent, 85, 160),
@@ -1602,6 +1652,18 @@ public sealed class SceneCoordinator : IDisposable
             settings = settings with
             {
                 Appearance = settings.Appearance with { ScalePercent = 100 }
+            };
+        }
+
+        // Migrate SchemaVersion < 3 (or untouched Revision == 0 default):
+        // upgrade LegacyDefaultGlassTintArgb (0x8A16161A, 54%) -> DefaultGlassTintArgb (0x5916161A, 35% see-through default)
+        // while preserving any custom user opacity or custom RGB verbatim.
+        if ((state.SchemaVersion < 3 || state.Revision == 0) &&
+            settings.Appearance.GlassTintArgb == AppearanceSettings.LegacyDefaultGlassTintArgb)
+        {
+            settings = settings with
+            {
+                Appearance = settings.Appearance with { GlassTintArgb = AppearanceSettings.DefaultGlassTintArgb }
             };
         }
 

@@ -278,5 +278,7 @@ public sealed class StateStoreAndHabitImporterTests : IDisposable
         ImportPreview preview = await importer.BuildPreviewAsync(source, UserState.CreateDefault(), CancellationToken.None);
 
         Assert.Equal(expectedSillScalePercent, preview.ProposedState.Settings.Appearance.ScalePercent);
+        Assert.Equal(UserState.CurrentSchemaVersion, preview.ProposedState.SchemaVersion);
+        Assert.Equal(AppearanceSettings.DefaultGlassTintArgb, preview.ProposedState.Settings.Appearance.GlassTintArgb);
     }
 }
