@@ -29,7 +29,6 @@ public static unsafe class CompositionBackdropSmokeProbe
     private const int DWMWA_USE_HOSTBACKDROPBRUSH = 17;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     private const int DWMWCP_DONOTROUND = 1;
-    private const uint LWA_ALPHA = 0x00000002;
 
     private static readonly Guid IID_ICompositorDesktopInterop = new("29E691FA-4567-4DCA-B319-D0F207EB6807");
 
@@ -71,10 +70,6 @@ public static unsafe class CompositionBackdropSmokeProbe
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetWindowLongW(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
@@ -138,7 +133,6 @@ public static unsafe class CompositionBackdropSmokeProbe
                     throw new InvalidOperationException($"CreateWindowExW failed: {Marshal.GetLastWin32Error()}");
                 }
 
-                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
                 SetPropW(hwnd, "NonRudeHWND", (IntPtr)1);
                 int cornerPref = DWMWCP_DONOTROUND;
                 DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));

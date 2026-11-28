@@ -93,29 +93,36 @@ public static class Direct2DGeometryBuilder
     }
 
     /// <summary>
-    /// Creates the 0.5-physical-px inset 1.0px specular hairline path.
+    /// Creates a concentric 1.0px hairline stroke path at <paramref name="insetPx"/> physical pixels from the silhouette edge
+    /// (default +0.5px outer specular rim; +1.5px Dark inner refraction line; -0.5px Light exterior contact hairline).
     /// - FlushBottomTab uses FigureEnd.Open (Left + Top + Right ONLY; zero bottom stroke at rcMonitor.bottom).
     /// - FlushTopTab uses FigureEnd.Open (Right + Bottom + Left ONLY; zero top stroke at rcMonitor.top).
     /// - MicroGapPill &amp; Floating Pill use FigureEnd.Closed around the entire capsule perimeter.
     /// </summary>
-    public static ID2D1PathGeometry CreateHairlineStrokeGeometry(ID2D1Factory factory, in IslandBoxPx box)
+    public static ID2D1PathGeometry CreateHairlineStrokeGeometry(ID2D1Factory factory, in IslandBoxPx box, float insetPx = 0.5f)
     {
         ArgumentNullException.ThrowIfNull(factory);
 
         ID2D1PathGeometry path = factory.CreatePathGeometry();
         using ID2D1GeometrySink sink = path.Open();
 
-        float l = box.Left + 0.5f;
-        float r = box.Right - 0.5f;
+        float l = box.Left + insetPx;
+        float r = box.Right - insetPx;
+        if (r <= l + 0.5f)
+        {
+            float mid = (box.Left + box.Right) * 0.5f;
+            l = mid - 0.5f;
+            r = mid + 0.5f;
+        }
 
         if (box.HasOpenBottomRim)
         {
             // FlushBottomTab: open contour terminating cleanly on box.Bottom (border-bottom: 0)
-            float t = box.Top + 0.5f;
+            float t = box.Top + insetPx;
             float b = box.Bottom;
             float w = Math.Max(1f, r - l);
             float h = Math.Max(1f, b - t);
-            float rt = Math.Clamp(box.TopRadiusPx - 0.5f, 0f, Math.Min(w * 0.5f, h));
+            float rt = Math.Clamp(box.TopRadiusPx - insetPx, 0f, Math.Min(w * 0.5f, h));
 
             sink.BeginFigure(new Vector2(l, b), FigureBegin.Hollow);
             sink.AddLine(new Vector2(l, t + rt));
@@ -149,10 +156,10 @@ public static class Direct2DGeometryBuilder
         {
             // FlushTopTab: open contour starting at (r, box.Top) -> Bottom -> (l, box.Top) (border-top: 0)
             float t = box.Top;
-            float b = box.Bottom - 0.5f;
+            float b = box.Bottom - insetPx;
             float w = Math.Max(1f, r - l);
             float h = Math.Max(1f, b - t);
-            float rb = Math.Clamp(box.BottomRadiusPx - 0.5f, 0f, Math.Min(w * 0.5f, h));
+            float rb = Math.Clamp(box.BottomRadiusPx - insetPx, 0f, Math.Min(w * 0.5f, h));
 
             sink.BeginFigure(new Vector2(r, t), FigureBegin.Hollow);
             sink.AddLine(new Vector2(r, b - rb));
@@ -184,13 +191,13 @@ public static class Direct2DGeometryBuilder
         }
         else
         {
-            // MicroGapPill / Floating Pill: full 0.5px-inset closed perimeter
-            float t = box.Top + 0.5f;
-            float b = box.Bottom - 0.5f;
+            // MicroGapPill / Floating Pill: full concentric closed perimeter
+            float t = box.Top + insetPx;
+            float b = box.Bottom - insetPx;
             float w = Math.Max(1f, r - l);
             float h = Math.Max(1f, b - t);
             float rawRad = Math.Max(box.TopRadiusPx, box.BottomRadiusPx);
-            float rad = Math.Clamp(rawRad - 0.5f, 0f, Math.Min(w * 0.5f, h * 0.5f));
+            float rad = Math.Clamp(rawRad - insetPx, 0f, Math.Min(w * 0.5f, h * 0.5f));
             AppendHollowRoundedRect(sink, l, t, r, b, rad);
         }
 

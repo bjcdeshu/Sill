@@ -1,7 +1,10 @@
 #nullable enable
 using System;
+using System.Numerics;
 using Sill.Contracts;
 using Sill.Overlay.Geometry;
+using Sill.Overlay.Rendering;
+using Vortice.Direct2D1;
 using Xunit;
 
 namespace Sill.Overlay.Tests;
@@ -51,12 +54,12 @@ public sealed class IslandGeometryTests
         Assert.Equal(0, layout.IslandScreenPx.Height % 2);
         Assert.Equal(0, layout.IslandScreenPx.Width % 2);
 
-        // R_top = 15 DIP * 1.25 = 18.75px, R_bottom = 0, open 3-edge rim, 10 DIP grounding shade, no bezel line
+        // R_top = 15 DIP * 1.25 = 18.75px, R_bottom = 0, open 3-edge rim, 8 DIP grounding shade (10.0px @ 125% DPI), no bezel line
         Assert.Equal(18.75f, layout.IslandCanvasPx.TopRadiusPx, precision: 2);
         Assert.Equal(0f, layout.IslandCanvasPx.BottomRadiusPx, precision: 3);
         Assert.True(layout.IslandCanvasPx.HasOpenBottomRim);
         Assert.False(layout.IslandCanvasPx.HasOpenTopRim);
-        Assert.Equal(12.5f, layout.IslandCanvasPx.GroundingShadeHeightPx, precision: 2);
+        Assert.Equal(10.0f, layout.IslandCanvasPx.GroundingShadeHeightPx, precision: 2);
         Assert.Equal(0, layout.IslandCanvasPx.BezelReflectionWidthPx);
     }
 
@@ -119,20 +122,26 @@ public sealed class IslandGeometryTests
     }
 
     [Fact]
-    public void WoledTrackDriftAndOpticalTokens_RespectBoundsAndLuminanceRules()
+    public void WoledTrackDriftAndDualThemeGlassTokens_RespectBoundsAndNeverHijackAlpha()
     {
         Assert.Equal(0, IslandGeometryMath.ComputeTrackDriftPx("track-1", 1, enabled: false));
+        Assert.Equal(0, IslandGeometryMath.ComputeTrackDriftPx("track-1", 1, enabled: true, dockMode: IslandDockMode.Floating));
 
         for (int i = 0; i < 64; i++)
         {
-            int shift = IslandGeometryMath.ComputeTrackDriftPx($"netease:{10000 + i}", i, enabled: true);
+            int shift = IslandGeometryMath.ComputeTrackDriftPx($"netease:{10000 + i}", i, enabled: true, dockMode: IslandDockMode.Bottom);
             Assert.InRange(shift, -6, 6);
             Assert.Equal(0, Math.Abs(shift) % 2);
         }
 
-        var app = new AppearanceSettings();
-        Assert.Equal(0x8A16161Au, IslandGeometryMath.ResolveEffectiveGlassTintArgb(app, backdropLuminance: 0.25));
-        Assert.Equal(0xA818181Cu, IslandGeometryMath.ResolveEffectiveGlassTintArgb(app, backdropLuminance: 0.85));
+        // v0.3.0 Dual-theme glass tint preserves stored alpha verbatim (zero +30 alpha darkening hijack!)
+        var seeThrough35 = new AppearanceSettings(GlassTintArgb: AppearanceSettings.DefaultGlassTintArgb);
+        Assert.Equal(0x59141418u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(seeThrough35, isLight: false));
+        Assert.Equal(0x59F6F8FCu, IslandGeometryMath.ResolveEffectiveGlassTintArgb(seeThrough35, isLight: true));
+
+        var solidLight = new AppearanceSettings(GlassTintArgb: 0xFF16161A);
+        Assert.Equal(0xFF141418u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(solidLight, isLight: false));
+        Assert.Equal(0xFFEDEFF3u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(solidLight, isLight: true));
 
         var clampedWhite = IslandGeometryMath.ArgbToColor4(0xFFFFFFFFu, clampWoledPeak: true);
         Assert.True(clampedWhite.R <= 245f / 255f + 1e-4f);
@@ -164,7 +173,7 @@ public sealed class IslandGeometryTests
         Assert.Equal(IslandDockMode.Top, collapsed.DockMode);
         Assert.Equal(VerticalGrowthAnchor.Top, collapsed.VerticalAnchor);
 
-        // FlushTopTab: top = 0, R_top = 0, R_bottom = 15 DIP * 1.25 (17 DIP expanded), open top rim, top grounding shade
+        // FlushTopTab: top = 0, R_top = 0, R_bottom = 15 DIP * 1.25 (17 DIP expanded), open top rim, 8 DIP top grounding shade (10.0px)
         Assert.Equal(0, collapsed.IslandScreenPx.Top);
         Assert.Equal(0, expanded.IslandScreenPx.Top);
         Assert.True(expanded.IslandScreenPx.Bottom > collapsed.IslandScreenPx.Bottom);
@@ -174,7 +183,7 @@ public sealed class IslandGeometryTests
         Assert.True(collapsed.IslandCanvasPx.HasOpenTopRim);
         Assert.False(collapsed.IslandCanvasPx.HasOpenBottomRim);
         Assert.True(collapsed.IslandCanvasPx.GroundingShadeAtTop);
-        Assert.Equal(12.5f, collapsed.IslandCanvasPx.GroundingShadeHeightPx, precision: 2);
+        Assert.Equal(10.0f, collapsed.IslandCanvasPx.GroundingShadeHeightPx, precision: 2);
 
         // Lyric row stays anchored at top (zero vertical jump!) while transport bar unfolds downward below it
         Assert.Equal(collapsed.LyricViewportCanvasPx.Top, expanded.LyricViewportCanvasPx.Top);
@@ -193,26 +202,26 @@ public sealed class IslandGeometryTests
     }
 
     [Fact]
-    public void FloatingPill_EdgeAwareGrowthAnchors_GrowInwardAndRoundTripDragWithZeroPixelJump()
+    public void FloatingPill_EdgeAwareGrowthAnchors_ZeroWoledDrift_AndZeroPixelJumpRoundTrip()
     {
         // 1. Left-Upper Floating Pill: locks Left & Top, grows rightward & expands downward
         var leftTopApp = new AppearanceSettings(
             Shape: GlassShape.FlushBottomTab, // Floating ALWAYS renders full capsule regardless of Shape!
             DockMode: IslandDockMode.Floating,
             FloatingNormalizedX: 0.08,
-            FloatingNormalizedY: 0.15,
-            FloatingLocked: false);
+            FloatingNormalizedY: 0.15);
 
         IslandLayoutMetrics leftNarrow = IslandGeometryMath.ComputeLayout(
-            Monitor2560At125Dpi, leftTopApp, desiredLyricWidthPx: 140, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 4);
+            Monitor2560At125Dpi, leftTopApp, desiredLyricWidthPx: 140, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 6);
         IslandLayoutMetrics leftWide = IslandGeometryMath.ComputeLayout(
-            Monitor2560At125Dpi, leftTopApp, desiredLyricWidthPx: 560, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 4);
+            Monitor2560At125Dpi, leftTopApp, desiredLyricWidthPx: 560, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 6);
         IslandLayoutMetrics leftExpanded = IslandGeometryMath.ComputeLayout(
-            Monitor2560At125Dpi, leftTopApp, desiredLyricWidthPx: 300, isExpanded: true, hasSecondLine: false, compactMode: false, driftOffsetPx: 4);
+            Monitor2560At125Dpi, leftTopApp, desiredLyricWidthPx: 300, isExpanded: true, hasSecondLine: false, compactMode: false, driftOffsetPx: 6);
 
         Assert.Equal(HorizontalGrowthAnchor.Left, leftNarrow.HorizontalAnchor);
         Assert.Equal(VerticalGrowthAnchor.Top, leftNarrow.VerticalAnchor);
-        Assert.True(leftNarrow.IsFloatingUnlocked);
+        Assert.False(leftNarrow.IsFloatingUnlocked);
+        Assert.Equal(0, leftNarrow.DriftOffsetPx);
         Assert.Equal(leftNarrow.IslandCanvasPx.Height * 0.5f, leftNarrow.IslandCanvasPx.TopRadiusPx, precision: 2);
         Assert.Equal(leftNarrow.IslandCanvasPx.Height * 0.5f, leftNarrow.IslandCanvasPx.BottomRadiusPx, precision: 2);
         Assert.False(leftNarrow.IslandCanvasPx.HasOpenBottomRim);
@@ -224,12 +233,20 @@ public sealed class IslandGeometryTests
         Assert.Equal(leftNarrow.IslandScreenPx.Top, leftExpanded.IslandScreenPx.Top); // Top locked, expands downward!
         Assert.True(leftExpanded.IslandScreenPx.Bottom > leftNarrow.IslandScreenPx.Bottom);
 
-        // 2. Right-Lower Floating Pill: locks Right & Bottom, grows leftward & expands upward
+        // 2. Center Floating Pill ALSO enforces 0 WOLED drift even when driftOffsetPx != 0
+        var centerApp = new AppearanceSettings(DockMode: IslandDockMode.Floating, FloatingNormalizedX: 0.50, FloatingNormalizedY: 0.50);
+        IslandLayoutMetrics centerNoDrift = IslandGeometryMath.ComputeLayout(
+            Monitor2560At125Dpi, centerApp, desiredLyricWidthPx: 240, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 0);
+        IslandLayoutMetrics centerWithDriftInput = IslandGeometryMath.ComputeLayout(
+            Monitor2560At125Dpi, centerApp, desiredLyricWidthPx: 240, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 6);
+        Assert.Equal(0, centerWithDriftInput.DriftOffsetPx);
+        Assert.Equal(centerNoDrift.IslandScreenPx, centerWithDriftInput.IslandScreenPx);
+
+        // 3. Right-Lower Floating Pill: locks Right & Bottom, grows leftward & expands upward
         var rightBotApp = new AppearanceSettings(
             DockMode: IslandDockMode.Floating,
             FloatingNormalizedX: 0.94,
-            FloatingNormalizedY: 0.88,
-            FloatingLocked: true);
+            FloatingNormalizedY: 0.88);
 
         IslandLayoutMetrics rightNarrow = IslandGeometryMath.ComputeLayout(
             Monitor2560At125Dpi, rightBotApp, desiredLyricWidthPx: 140, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 0);
@@ -240,13 +257,12 @@ public sealed class IslandGeometryTests
 
         Assert.Equal(HorizontalGrowthAnchor.Right, rightNarrow.HorizontalAnchor);
         Assert.Equal(VerticalGrowthAnchor.Bottom, rightNarrow.VerticalAnchor);
-        Assert.False(rightNarrow.IsFloatingUnlocked);
-        Assert.Equal(rightNarrow.IslandScreenPx.Right, rightWide.IslandScreenPx.Right); // Right edge 100% locked!
-        Assert.True(rightWide.IslandScreenPx.Left < rightNarrow.IslandScreenPx.Left); // Grows leftward!
-        Assert.Equal(rightNarrow.IslandScreenPx.Bottom, rightExpanded.IslandScreenPx.Bottom); // Bottom locked, expands upward!
+        Assert.Equal(rightNarrow.IslandScreenPx.Right, rightWide.IslandScreenPx.Right);
+        Assert.True(rightWide.IslandScreenPx.Left < rightNarrow.IslandScreenPx.Left);
+        Assert.Equal(rightNarrow.IslandScreenPx.Bottom, rightExpanded.IslandScreenPx.Bottom);
         Assert.True(rightExpanded.IslandScreenPx.Top < rightNarrow.IslandScreenPx.Top);
 
-        // 3. Bijective drag release round-trip across Left, Center, Right & Secondary Monitor (0..1px rounding max)
+        // 4. Bijective drag release round-trip across Left, Center, Right & Secondary Monitor (0..1px rounding max)
         (MonitorDescriptor Mon, int Left, int Top)[] dragTargets =
         {
             (Monitor2560At125Dpi, 48, 96),           // Left + Top
@@ -260,7 +276,7 @@ public sealed class IslandGeometryTests
         {
             IslandLayoutMetrics sample = IslandGeometryMath.ComputeLayout(
                 mon,
-                new AppearanceSettings(DockMode: IslandDockMode.Floating, ScalePercent: 100, FloatingLocked: false),
+                new AppearanceSettings(DockMode: IslandDockMode.Floating, ScalePercent: 100),
                 desiredLyricWidthPx: 240,
                 isExpanded: false,
                 hasSecondLine: false,
@@ -277,50 +293,81 @@ public sealed class IslandGeometryTests
                 ScalePercent: 100,
                 FloatingMonitorId: saved.MonitorId,
                 FloatingNormalizedX: saved.NormalizedX,
-                FloatingNormalizedY: saved.NormalizedY,
-                FloatingLocked: false);
+                FloatingNormalizedY: saved.NormalizedY);
 
             IslandLayoutMetrics reconstructed = IslandGeometryMath.ComputeLayout(
-                mon, persistedApp, desiredLyricWidthPx: 240, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 0);
+                mon, persistedApp, desiredLyricWidthPx: 240, isExpanded: false, hasSecondLine: false, compactMode: false, driftOffsetPx: 6);
 
             Assert.True(
                 Math.Abs(reconstructed.IslandScreenPx.Left - targetLeft) <= 1,
-                $"Left mismatch on {mon.Id}: targetLeft={targetLeft}, gotLeft={reconstructed.IslandScreenPx.Left}, w={w}, savedNx={saved.NormalizedX}, hAnchor={saved.HorizontalAnchor}");
+                $"Left mismatch on {mon.Id}: targetLeft={targetLeft}, gotLeft={reconstructed.IslandScreenPx.Left}");
             Assert.True(
                 Math.Abs(reconstructed.IslandScreenPx.Top - targetTop) <= 1,
-                $"Top mismatch on {mon.Id}: targetTop={targetTop}, gotTop={reconstructed.IslandScreenPx.Top}, h={h}, savedNy={saved.NormalizedY}, vAnchor={saved.VerticalAnchor}, canvas={reconstructed.CanvasScreenPx}");
+                $"Top mismatch on {mon.Id}: targetTop={targetTop}, gotTop={reconstructed.IslandScreenPx.Top}");
         }
     }
 
     [Fact]
-    public void LiquidGlassOpacityAndClarity_PreservesZeroAlpha_AppliesConditionalBrightBoost_AndScalesRimSubtlety()
+    public void DualThemeRimOptics_ConcentricHairlines_AndRec709ColorMatrix_BehaveExactToSpec()
     {
-        // 0% crystal-clear glass preserves alpha == 0 instead of falling back to 54%
+        // 0% blurred clear ice: Dark rimTop = 0.22, Light rimTop = 0.85
         var clearIce = new AppearanceSettings(GlassTintArgb: 0x0016161A, GlassBlurEnabled: true);
-        Assert.Equal(0x0016161Au, IslandGeometryMath.ResolveEffectiveGlassTintArgb(clearIce, backdropLuminance: 0.20));
-        Assert.InRange(IslandGeometryMath.ComputeHairlineRimAlpha(clearIce), 0.08f, 0.15f);
+        Assert.Equal(0x00141418u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(clearIce, isLight: false));
+        Assert.Equal(0x00F6F8FCu, IslandGeometryMath.ResolveEffectiveGlassTintArgb(clearIce, isLight: true));
+        Assert.Equal(0.22f, IslandGeometryMath.ComputeHairlineRimAlpha(clearIce, isLight: false), precision: 2);
+        Assert.Equal(0.85f, IslandGeometryMath.ComputeHairlineRimAlpha(clearIce, isLight: true), precision: 2);
 
-        // 0% with GlassBlurEnabled = false becomes completely invisible backdrop (rim alpha == 0.0)
+        // 35% see-through default: Dark rimTop peaks ~0.28, Light rimTop = 0.85
+        var defaultSeeThrough = new AppearanceSettings(GlassTintArgb: AppearanceSettings.DefaultGlassTintArgb, GlassBlurEnabled: true);
+        Assert.InRange(IslandGeometryMath.ComputeHairlineRimAlpha(defaultSeeThrough, isLight: false), 0.275f, 0.285f);
+        Assert.Equal(0.85f, IslandGeometryMath.ComputeHairlineRimAlpha(defaultSeeThrough, isLight: true), precision: 2);
+
+        // 100% solid: Dark rimTop = 0.16, Light rimTop = 0.60
+        var solidApp = new AppearanceSettings(GlassTintArgb: 0xFF16161A, GlassBlurEnabled: true);
+        Assert.Equal(0.16f, IslandGeometryMath.ComputeHairlineRimAlpha(solidApp, isLight: false), precision: 2);
+        Assert.Equal(0.60f, IslandGeometryMath.ComputeHairlineRimAlpha(solidApp, isLight: true), precision: 2);
+
+        // 0% unblurred becomes completely invisible backdrop (rim alpha == 0.0)
         var pureFloatingLyrics = new AppearanceSettings(GlassTintArgb: 0x00000000, GlassBlurEnabled: false);
-        Assert.Equal(0u, pureFloatingLyrics.GlassTintArgb >> 24);
-        Assert.Equal(0.0f, IslandGeometryMath.ComputeHairlineRimAlpha(pureFloatingLyrics), precision: 4);
+        Assert.Equal(0.0f, IslandGeometryMath.ComputeHairlineRimAlpha(pureFloatingLyrics, isLight: false), precision: 4);
+        Assert.Equal(0.0f, IslandGeometryMath.ComputeHairlineRimAlpha(pureFloatingLyrics, isLight: true), precision: 4);
 
-        // Unlocked floating pill ALWAYS retains luminous rim cue even on 0% unblurred glass!
-        Assert.Equal(0.28f, IslandGeometryMath.ComputeHairlineRimAlpha(pureFloatingLyrics, isFloatingUnlocked: true), precision: 3);
+        // Custom RGB values pass through verbatim in both themes
+        var customTint = new AppearanceSettings(GlassTintArgb: 0x80000000, GlassBlurEnabled: false);
+        Assert.Equal(0x80000000u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(customTint, isLight: false));
+        Assert.Equal(0x80000000u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(customTint, isLight: true));
 
-        // 100% classic solid black (alpha == 255 >= 220) skips AdaptiveBrightBackdropTint boost and keeps restrained rim
-        var solidBlack = new AppearanceSettings(GlassTintArgb: 0xFF101014, GlassBlurEnabled: true, AdaptiveBrightBackdropTint: true);
-        Assert.Equal(0xFF101014u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(solidBlack, backdropLuminance: 0.95));
-        Assert.InRange(IslandGeometryMath.ComputeHairlineRimAlpha(solidBlack), 0.08f, 0.15f);
+        // Verify Rec.709 1.32x ColorMatrix keeps neutral grays invariant while boosting chromatic saturation by 1.32x
+        Span<float> m = stackalloc float[20];
+        CompositionEffectsInterop.BuildRec709SaturationMatrix(1.32f, m);
 
-        // Explicit pure #000000 black RGB with non-zero alpha (e.g. 0xFF000000 or 0x80000000) is preserved verbatim!
-        var pureZeroRgbOpaque = new AppearanceSettings(GlassTintArgb: 0xFF000000, GlassBlurEnabled: true, AdaptiveBrightBackdropTint: false);
-        Assert.Equal(0xFF000000u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(pureZeroRgbOpaque, backdropLuminance: 0.50));
-        var pureZeroRgbHalf = new AppearanceSettings(GlassTintArgb: 0x80000000, GlassBlurEnabled: false, AdaptiveBrightBackdropTint: false);
-        Assert.Equal(0x80000000u, IslandGeometryMath.ResolveEffectiveGlassTintArgb(pureZeroRgbHalf, backdropLuminance: 0.50));
+        (float grayR, float grayG, float grayB) = ApplyMatrix5x4(m, 0.5f, 0.5f, 0.5f);
+        Assert.Equal(0.5f, grayR, precision: 5);
+        Assert.Equal(0.5f, grayG, precision: 5);
+        Assert.Equal(0.5f, grayB, precision: 5);
 
-        // AdaptiveBrightBackdropTint is also skipped when GlassBlurEnabled == false
-        var unblurredSmoky = new AppearanceSettings(GlassTintArgb: 0x8A16161A, GlassBlurEnabled: false, AdaptiveBrightBackdropTint: true);
-        Assert.Equal(0x8A16161Au, IslandGeometryMath.ResolveEffectiveGlassTintArgb(unblurredSmoky, backdropLuminance: 0.95));
+        (float cyanR, float cyanG, float cyanB) = ApplyMatrix5x4(m, 0.0f, 0.70f, 1.0f);
+        Assert.True(cyanB - cyanR > 1.0f - 0.0f); // Chroma separation expanded > 1.0x!
+        float expectedCyanLuma = 0.2126f * 0.0f + 0.7152f * 0.70f + 0.0722f * 1.0f;
+        Assert.Equal(expectedCyanLuma, 0.2126f * cyanR + 0.7152f * cyanG + 0.0722f * cyanB, precision: 4); // Exact luminance conservation
+
+        // Verify +1.5px inner refraction & -0.5px exterior contact hairlines keep open bezel edges unstroked
+        using ID2D1Factory1 d2dFactory = D2D1.D2D1CreateFactory<ID2D1Factory1>();
+        var flushBox = new IslandBoxPx(100f, 180f, 420f, 220f, 18.75f, 0f, true, 10.0f, 0, 219.5f);
+        using ID2D1PathGeometry innerRim = Direct2DGeometryBuilder.CreateHairlineStrokeGeometry(d2dFactory, in flushBox, insetPx: 1.5f);
+        using ID2D1PathGeometry outerContact = Direct2DGeometryBuilder.CreateHairlineStrokeGeometry(d2dFactory, in flushBox, insetPx: -0.5f);
+
+        Assert.True(innerRim.StrokeContainsPoint(new Vector2(260f, 181.5f), 1.0f));
+        Assert.False(innerRim.StrokeContainsPoint(new Vector2(260f, 220f), 1.0f));
+        Assert.True(outerContact.StrokeContainsPoint(new Vector2(260f, 179.5f), 1.0f));
+        Assert.False(outerContact.StrokeContainsPoint(new Vector2(260f, 220f), 1.0f));
+    }
+
+    private static (float R, float G, float B) ApplyMatrix5x4(ReadOnlySpan<float> m, float r, float g, float b)
+    {
+        float outR = r * m[0] + g * m[4] + b * m[8] + m[12] + m[16];
+        float outG = r * m[1] + g * m[5] + b * m[9] + m[13] + m[17];
+        float outB = r * m[2] + g * m[6] + b * m[10] + m[14] + m[18];
+        return (outR, outG, outB);
     }
 }

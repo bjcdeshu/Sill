@@ -38,8 +38,7 @@ public static unsafe class CompositionEffectsInterop
     private static readonly Guid IID_ID2D1DeviceContext = typeof(ID2D1DeviceContext).GUID;
 
     // Built-in Direct2D1 Effect CLSIDs supported by Windows.UI.Composition
-    public static readonly Guid CLSID_D2D1GaussianBlur = new("1FEB6D69-2FE6-4AC9-8C58-1D7F93E7A6A5");
-    public static readonly Guid CLSID_D2D1Saturation = new("5CB2D9CF-327D-459F-A0CE-40C0B2086BF7");
+    public static readonly Guid CLSID_D2D1ColorMatrix = new("921F03D6-641C-47DF-852D-B4BB6153AE11");
     public static readonly Guid CLSID_D2D1ColorSource = new("61C23C20-AE69-4D8E-94CF-50078DF638F2");
     public static readonly Guid CLSID_D2D1Composite = new("48FC9F51-F6AC-48F1-8B58-3B28AC46F76D");
 
@@ -106,15 +105,6 @@ public static unsafe class CompositionEffectsInterop
         }
     }
 
-    private static IntPtr BoxNativeSingle(float v)
-    {
-        void** vtbl = *(void***)s_propertyValueStatics;
-        var fn = (delegate* unmanaged[Stdcall]<IntPtr, float, IntPtr*, int>)vtbl[14];
-        IntPtr insp = IntPtr.Zero;
-        Marshal.ThrowExceptionForHR(fn(s_propertyValueStatics, v, &insp));
-        return QueryAndConsumePropertyValue(insp);
-    }
-
     private static IntPtr BoxNativeUInt32(uint v)
     {
         void** vtbl = *(void***)s_propertyValueStatics;
@@ -135,12 +125,78 @@ public static unsafe class CompositionEffectsInterop
 
     private static IntPtr BoxNativeVector4(Vector4 v)
     {
-        float* arr = stackalloc float[4] { v.X, v.Y, v.Z, v.W };
-        void** vtbl = *(void***)s_propertyValueStatics;
-        var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, float*, IntPtr*, int>)vtbl[33];
-        IntPtr insp = IntPtr.Zero;
-        Marshal.ThrowExceptionForHR(fn(s_propertyValueStatics, 4u, arr, &insp));
-        return QueryAndConsumePropertyValue(insp);
+        Span<float> arr = stackalloc float[4] { v.X, v.Y, v.Z, v.W };
+        return BoxNativeSingleArray(arr);
+    }
+
+    private static IntPtr BoxNativeSingleArray(ReadOnlySpan<float> values)
+    {
+        fixed (float* ptr = values)
+        {
+            void** vtbl = *(void***)s_propertyValueStatics;
+            var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, float*, IntPtr*, int>)vtbl[33];
+            IntPtr insp = IntPtr.Zero;
+            Marshal.ThrowExceptionForHR(fn(s_propertyValueStatics, (uint)values.Length, ptr, &insp));
+            return QueryAndConsumePropertyValue(insp);
+        }
+    }
+
+    private static void ReleasePropertyValues(IntPtr[]? values)
+    {
+        if (values is null) return;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (values[i] != IntPtr.Zero)
+            {
+                Marshal.Release(values[i]);
+                values[i] = IntPtr.Zero;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Builds a 5x4 row-major Direct2D ColorMatrix (float[20]) applying a Rec.709 chroma saturation factor
+    /// around luminance (0.2126, 0.7152, 0.0722) without clamping saturation at 1.0 like CLSID_D2D1Saturation.
+    /// Neutral grays/whites remain 100% invariant.
+    /// </summary>
+    public static void BuildRec709SaturationMatrix(float saturation, Span<float> matrix20)
+    {
+        if (matrix20.Length < 20)
+        {
+            throw new ArgumentException("D2D1 5x4 ColorMatrix requires 20 floats.", nameof(matrix20));
+        }
+
+        matrix20.Slice(0, 20).Clear();
+        float s = Math.Clamp(saturation, 0.0f, 3.0f);
+        const float lr = 0.2126f;
+        const float lg = 0.7152f;
+        const float lb = 0.0722f;
+
+        // Row 0 (multiplies input R -> [outR, outG, outB, outA])
+        matrix20[0] = lr + (1.0f - lr) * s;
+        matrix20[1] = lr * (1.0f - s);
+        matrix20[2] = lr * (1.0f - s);
+        matrix20[3] = 0.0f;
+
+        // Row 1 (multiplies input G -> [outR, outG, outB, outA])
+        matrix20[4] = lg * (1.0f - s);
+        matrix20[5] = lg + (1.0f - lg) * s;
+        matrix20[6] = lg * (1.0f - s);
+        matrix20[7] = 0.0f;
+
+        // Row 2 (multiplies input B -> [outR, outG, outB, outA])
+        matrix20[8] = lb * (1.0f - s);
+        matrix20[9] = lb * (1.0f - s);
+        matrix20[10] = lb + (1.0f - lb) * s;
+        matrix20[11] = 0.0f;
+
+        // Row 3 (multiplies input A -> [outR, outG, outB, outA])
+        matrix20[12] = 0.0f;
+        matrix20[13] = 0.0f;
+        matrix20[14] = 0.0f;
+        matrix20[15] = 1.0f;
+
+        // Row 4 (additive offset -> [0, 0, 0, 0])
     }
 
     private static IntPtr QueryAndConsumePropertyValue(IntPtr inspectable)
@@ -161,9 +217,39 @@ public static unsafe class CompositionEffectsInterop
         CompositionBrush Brush,
         CompositionBackdropBrush? HostBackdrop,
         bool HasLiveHostBackdrop,
-        bool HasGaussianBlurStage,
+        bool HasChromaBoostStage,
+        bool SupportsDynamicTintUpdate = false,
+        float ActiveSaturation = 1.32f,
         string? DiagnosticError = null) : IDisposable
     {
+        public bool TryUpdateTint(uint tintArgb, bool transparencyAllowed, bool glassBlurEnabled, float saturation = 1.32f)
+        {
+            byte a = (byte)(tintArgb >> 24);
+            if (!HasLiveHostBackdrop
+                || !SupportsDynamicTintUpdate
+                || !glassBlurEnabled
+                || !transparencyAllowed
+                || a >= 250
+                || MathF.Abs(saturation - ActiveSaturation) > 0.005f
+                || Brush is not CompositionEffectBrush effectBrush)
+            {
+                return false;
+            }
+
+            try
+            {
+                byte r = (byte)(tintArgb >> 16);
+                byte g = (byte)(tintArgb >> 8);
+                byte b = (byte)tintArgb;
+                effectBrush.Properties.InsertColor("Tint.Color", Windows.UI.Color.FromArgb(a, r, g, b));
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public void Dispose()
         {
             Brush.Dispose();
@@ -172,27 +258,28 @@ public static unsafe class CompositionEffectsInterop
     }
 
     /// <summary>
-    /// Creates the WinShun × Lyricify Liquid Glass brush:
-    /// - When <paramref name="glassBlurEnabled"/> is false or tint alpha is 255 (100% solid black), skips HostBackdropBrush
-    ///   and Gaussian blur completely for zero GPU blur cost (or pure invisible backdrop at 0% alpha).
-    /// - Otherwise builds HostBackdropBrush -&gt; GaussianBlur(18 DIP, Hard) -&gt; Saturation(1.35x) -&gt; SourceOver Smoky Tint.
+    /// Creates the v0.3.0 Single-Blur See-Through Liquid Glass brush:
+    /// - Solid (alpha &gt;= 250 &amp;&amp; glassBlurEnabled): zero-blur opaque ColorBrush(255, r, g, b).
+    /// - Unblurred (!glassBlurEnabled): zero-blur ColorBrush(a, r, g, b).
+    /// - OS Transparency disabled (!transparencyAllowed): fallback ColorBrush(max(a, 232), r, g, b).
+    /// - Live See-Through Liquid Glass: DWM native ~30px HostBackdropBrush -&gt; CLSID_D2D1ColorMatrix (1.32x Rec.709
+    ///   chroma vibrancy boost, zero extra GaussianBlur!) -&gt; CLSID_D2D1Composite(SourceOver, [ChromaBoost, Tint]).
     /// </summary>
     public static LiquidGlassBrushBundle CreateLiquidGlassBrush(
         Compositor compositor,
-        uint smokyTintArgb,
+        uint tintArgb,
         bool transparencyAllowed,
-        float blurSigmaPx = 22.5f,
-        float saturation = IslandGeometryMath.GlassSaturation,
-        bool glassBlurEnabled = true)
+        bool glassBlurEnabled = true,
+        float saturation = IslandGeometryMath.GlassSaturation)
     {
         ArgumentNullException.ThrowIfNull(compositor);
 
-        byte a = (byte)(smokyTintArgb >> 24);
-        byte r = (byte)(smokyTintArgb >> 16);
-        byte g = (byte)(smokyTintArgb >> 8);
-        byte b = (byte)smokyTintArgb;
+        byte a = (byte)(tintArgb >> 24);
+        byte r = (byte)(tintArgb >> 16);
+        byte g = (byte)(tintArgb >> 8);
+        byte b = (byte)tintArgb;
 
-        // 1. Explicit Acrylic Blur OFF or >= 98% Solid Classic Black (alpha >= 250 when blurred): zero-cost ColorBrush!
+        // 1. Solid (>= 98% alpha when blurred) or Unblurred (!glassBlurEnabled): zero-blur ColorBrush
         if (!glassBlurEnabled || a >= 250)
         {
             byte solidOrTintedAlpha = glassBlurEnabled ? (byte)255 : a;
@@ -201,7 +288,9 @@ public static unsafe class CompositionEffectsInterop
                 compositor.CreateColorBrush(directColor),
                 HostBackdrop: null,
                 HasLiveHostBackdrop: false,
-                HasGaussianBlurStage: false);
+                HasChromaBoostStage: false,
+                SupportsDynamicTintUpdate: false,
+                ActiveSaturation: saturation);
         }
 
         // 2. OS Transparency Effects disabled fallback
@@ -212,10 +301,14 @@ public static unsafe class CompositionEffectsInterop
                 compositor.CreateColorBrush(fallbackColor),
                 HostBackdrop: null,
                 HasLiveHostBackdrop: false,
-                HasGaussianBlurStage: false);
+                HasChromaBoostStage: false,
+                SupportsDynamicTintUpdate: false,
+                ActiveSaturation: saturation);
         }
 
-        Vector4 tintVec = IslandGeometryMath.ArgbToVector4(smokyTintArgb);
+        Vector4 tintVec = IslandGeometryMath.ArgbToVector4(tintArgb);
+        Span<float> chromaMatrix = stackalloc float[20];
+        BuildRec709SaturationMatrix(saturation, chromaMatrix);
 
         CompositionBackdropBrush? hostBackdrop = null;
         try
@@ -223,88 +316,51 @@ public static unsafe class CompositionEffectsInterop
             hostBackdrop = compositor.CreateHostBackdropBrush();
             var backdropSourceParam = new CompositionEffectSourceParameter("Backdrop");
 
-            // Attempt Tier 1: HostBackdrop -> GaussianBlur -> Saturation(1.35) -> Composite(ColorSource(smokyTint))
+            // Tier 1: HostBackdrop -> ColorMatrix(1.32x Rec.709 Chroma) -> Composite(SourceOver, [ChromaBoost, Tint])
             try
             {
-                using var blurEffect = new NativeD2D1Effect(
-                    "Blur",
-                    CLSID_D2D1GaussianBlur,
-                    nativePropertyValues: new[]
-                    {
-                        BoxNativeSingle(Math.Clamp(blurSigmaPx, 1.0f, 64.0f)), // StandardDeviation (0)
-                        BoxNativeUInt32(1u), // Optimization = Balanced (1)
-                        BoxNativeUInt32(1u)  // BorderMode = Hard (2)
-                    },
-                    sources: new object[] { backdropSourceParam });
+                using NativeD2D1Effect chromaEffect = CreateColorMatrixEffectNode(chromaMatrix, backdropSourceParam);
+                using NativeD2D1Effect tintEffect = CreateTintEffectNode(tintVec);
+                using NativeD2D1Effect compositeEffect = CreateSourceOverCompositeEffectNode(chromaEffect, tintEffect);
 
-                using var satEffect = new NativeD2D1Effect(
-                    "Sat",
-                    CLSID_D2D1Saturation,
-                    nativePropertyValues: new[] { BoxNativeSingle(saturation) },
-                    sources: new object[] { blurEffect });
-
-                using var tintEffect = new NativeD2D1Effect(
-                    "Tint",
-                    CLSID_D2D1ColorSource,
-                    nativePropertyValues: new[] { BoxNativeVector4(tintVec) },
-                    sources: Array.Empty<object>());
-
-                using var compositeEffect = new NativeD2D1Effect(
-                    "GlassComposite",
-                    CLSID_D2D1Composite,
-                    nativePropertyValues: new[] { BoxNativeUInt32(0u) }, // SourceOver
-                    sources: new object[] { satEffect, tintEffect });
-
-                IGraphicsEffect winrtGraph = MarshalInterface<IGraphicsEffect>.FromAbi(compositeEffect.InspectablePtr);
-                using CompositionEffectFactory factory = compositor.CreateEffectFactory(winrtGraph);
-                CompositionEffectBrush effectBrush = factory.CreateBrush();
-                effectBrush.SetSourceParameter("Backdrop", hostBackdrop);
+                (CompositionEffectBrush effectBrush, bool supportsDynamicTint) = CompileEffectBrush(
+                    compositor,
+                    compositeEffect,
+                    hostBackdrop);
 
                 return new LiquidGlassBrushBundle(
                     effectBrush,
                     hostBackdrop,
                     HasLiveHostBackdrop: true,
-                    HasGaussianBlurStage: true);
+                    HasChromaBoostStage: true,
+                    SupportsDynamicTintUpdate: supportsDynamicTint,
+                    ActiveSaturation: saturation);
             }
             catch (Exception tier1Ex)
             {
-                // Tier 2: Windows DWM HostBackdropBrush already includes native Acrylic Gaussian blur;
-                // apply 1.35x saturation boost + smoky tint composite directly over HostBackdropBrush.
+                // Clean fallback: HostBackdrop -> SourceOver Tint directly if ColorMatrix is rejected
                 try
                 {
-                    using var satEffect = new NativeD2D1Effect(
-                        "Sat",
-                        CLSID_D2D1Saturation,
-                        nativePropertyValues: new[] { BoxNativeSingle(saturation) },
-                        sources: new object[] { backdropSourceParam });
+                    using NativeD2D1Effect tintEffect = CreateTintEffectNode(tintVec);
+                    using NativeD2D1Effect compositeEffect = CreateSourceOverCompositeEffectNode(backdropSourceParam, tintEffect);
 
-                    using var tintEffect = new NativeD2D1Effect(
-                        "Tint",
-                        CLSID_D2D1ColorSource,
-                        nativePropertyValues: new[] { BoxNativeVector4(tintVec) },
-                        sources: Array.Empty<object>());
-
-                    using var compositeEffect = new NativeD2D1Effect(
-                        "GlassComposite",
-                        CLSID_D2D1Composite,
-                        nativePropertyValues: new[] { BoxNativeUInt32(0u) },
-                        sources: new object[] { satEffect, tintEffect });
-
-                    IGraphicsEffect winrtGraph = MarshalInterface<IGraphicsEffect>.FromAbi(compositeEffect.InspectablePtr);
-                    using CompositionEffectFactory factory = compositor.CreateEffectFactory(winrtGraph);
-                    CompositionEffectBrush effectBrush = factory.CreateBrush();
-                    effectBrush.SetSourceParameter("Backdrop", hostBackdrop);
+                    (CompositionEffectBrush effectBrush, bool supportsDynamicTint) = CompileEffectBrush(
+                        compositor,
+                        compositeEffect,
+                        hostBackdrop);
 
                     return new LiquidGlassBrushBundle(
                         effectBrush,
                         hostBackdrop,
                         HasLiveHostBackdrop: true,
-                        HasGaussianBlurStage: false,
-                        DiagnosticError: $"Tier1 fallback: {tier1Ex.Message}");
+                        HasChromaBoostStage: false,
+                        SupportsDynamicTintUpdate: supportsDynamicTint,
+                        ActiveSaturation: saturation,
+                        DiagnosticError: $"ColorMatrix fallback: {tier1Ex.Message}");
                 }
                 catch (Exception tier2Ex)
                 {
-                    throw new InvalidOperationException($"Tier1: {tier1Ex.Message} | Tier2: {tier2Ex.Message}", tier2Ex);
+                    throw new InvalidOperationException($"ColorMatrix: {tier1Ex.Message} | DirectComposite: {tier2Ex.Message}", tier2Ex);
                 }
             }
         }
@@ -312,11 +368,99 @@ public static unsafe class CompositionEffectsInterop
         {
             hostBackdrop?.Dispose();
             return new LiquidGlassBrushBundle(
-                compositor.CreateColorBrush(Windows.UI.Color.FromArgb(Math.Max(a, (byte)228), r, g, b)),
+                compositor.CreateColorBrush(Windows.UI.Color.FromArgb(Math.Max(a, (byte)232), r, g, b)),
                 HostBackdrop: null,
                 HasLiveHostBackdrop: false,
-                HasGaussianBlurStage: false,
+                HasChromaBoostStage: false,
+                SupportsDynamicTintUpdate: false,
+                ActiveSaturation: saturation,
                 DiagnosticError: outerEx.ToString());
+        }
+    }
+
+    private static NativeD2D1Effect CreateColorMatrixEffectNode(ReadOnlySpan<float> matrix20, object source)
+    {
+        var props = new IntPtr[3];
+        try
+        {
+            props[0] = BoxNativeSingleArray(matrix20); // D2D1_COLORMATRIX_PROP_COLOR_MATRIX (0)
+            props[1] = BoxNativeUInt32(1u);            // D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED (1)
+            props[2] = BoxNativeBoolean(true);         // D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT (2)
+            return new NativeD2D1Effect(
+                "ChromaBoost",
+                CLSID_D2D1ColorMatrix,
+                nativePropertyValues: props,
+                sources: new[] { source });
+        }
+        catch
+        {
+            ReleasePropertyValues(props);
+            throw;
+        }
+    }
+
+    private static NativeD2D1Effect CreateTintEffectNode(Vector4 tintVec)
+    {
+        var props = new IntPtr[1];
+        try
+        {
+            props[0] = BoxNativeVector4(tintVec);
+            var mappings = new Dictionary<string, (uint Index, uint Mapping)>(StringComparer.Ordinal)
+            {
+                ["Color"] = (0u, GRAPHICS_EFFECT_PROPERTY_MAPPING_COLOR_TO_VECTOR4)
+            };
+            return new NativeD2D1Effect(
+                "Tint",
+                CLSID_D2D1ColorSource,
+                nativePropertyValues: props,
+                sources: Array.Empty<object>(),
+                namedMappings: mappings);
+        }
+        catch
+        {
+            ReleasePropertyValues(props);
+            throw;
+        }
+    }
+
+    private static NativeD2D1Effect CreateSourceOverCompositeEffectNode(object backgroundSource, object foregroundSource)
+    {
+        var props = new IntPtr[1];
+        try
+        {
+            props[0] = BoxNativeUInt32(0u); // D2D1_COMPOSITE_MODE_SOURCE_OVER = 0
+            return new NativeD2D1Effect(
+                "GlassComposite",
+                CLSID_D2D1Composite,
+                nativePropertyValues: props,
+                sources: new[] { backgroundSource, foregroundSource });
+        }
+        catch
+        {
+            ReleasePropertyValues(props);
+            throw;
+        }
+    }
+
+    private static (CompositionEffectBrush Brush, bool SupportsDynamicTint) CompileEffectBrush(
+        Compositor compositor,
+        NativeD2D1Effect rootEffect,
+        CompositionBackdropBrush hostBackdrop)
+    {
+        IGraphicsEffect winrtGraph = MarshalInterface<IGraphicsEffect>.FromAbi(rootEffect.InspectablePtr);
+        try
+        {
+            using CompositionEffectFactory animFactory = compositor.CreateEffectFactory(winrtGraph, new[] { "Tint.Color" });
+            CompositionEffectBrush brush = animFactory.CreateBrush();
+            brush.SetSourceParameter("Backdrop", hostBackdrop);
+            return (brush, true);
+        }
+        catch
+        {
+            using CompositionEffectFactory staticFactory = compositor.CreateEffectFactory(winrtGraph);
+            CompositionEffectBrush brush = staticFactory.CreateBrush();
+            brush.SetSourceParameter("Backdrop", hostBackdrop);
+            return (brush, false);
         }
     }
 
