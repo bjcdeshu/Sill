@@ -265,7 +265,7 @@ public sealed class HoverEvadeStateMachine
                 _modifierInsideAtDown = summonHitBox.Contains(obs.ScreenX, obs.ScreenY);
                 _modifierContaminated = obs.ForeignKeyDown
                     || obs.HeldModifiers != behavior.MiniPlayerModifier
-                    || (_state != OverlayInteractionState.MiniPlayerExpanded && (obs.MouseButtonDown || dragLocked));
+                    || (_state != OverlayInteractionState.MiniPlayerExpanded && obs.MouseButtonDown);
                 _summonedThisModifierHold = false;
             }
             else

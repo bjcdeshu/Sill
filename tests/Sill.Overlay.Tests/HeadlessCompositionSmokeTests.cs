@@ -558,6 +558,43 @@ public sealed class HeadlessCompositionSmokeTests
         Assert.True(emittedCommands.TryDequeue(out AppCommand? finalDragCmd));
         Assert.Equal(AppCommandKind.UpdateFloatingPosition, finalDragCmd!.Kind);
 
+        // (c) Mixed-DPI expanded drag (PRIMARY 120 DPI -> MON_RIGHT 144 DPI = 1.20x scale):
+        //     _latchedExpandedDesiredWidthPx scales proportionally across monitors so expanded pill width matches dragged DPI!
+        var expandedWideOnPrimary = floatingSettings with
+        {
+            Appearance = floatingSettings.Appearance with
+            {
+                FloatingMonitorId = "PRIMARY",
+                FloatingNormalizedX = 0.5,
+                FloatingNormalizedY = 0.85
+            }
+        };
+        controller.ApplyScene(baseScene with
+        {
+            Revision = 15,
+            Media = mediaCyan with { Clock = clock with { PositionMs = 12_000, AtQpc = Stopwatch.GetTimestamp() } },
+            Lyrics = wideAndShortLyrics,
+            Settings = expandedWideOnPrimary,
+            MiniPlayerExpanded = true
+        });
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 15, timeoutMs: 1500);
+        Thread.Sleep(120);
+
+        RectPx primaryExpandedBounds = controller.CurrentIslandScreenBounds;
+        int primaryExpW = primaryExpandedBounds.Width;
+        int expStartCx = (primaryExpandedBounds.Left + primaryExpandedBounds.Right) / 2;
+        int expStartCy = (primaryExpandedBounds.Top + primaryExpandedBounds.Bottom) / 2;
+
+        controller.BeginFloatingDragStep(expStartCx, expStartCy);
+        controller.MoveFloatingDragStep(3840, 600); // Center of MON_RIGHT (144 DPI = 1.50x vs PRIMARY 120 DPI = 1.25x -> 1.20x)
+        int rightMonExpandedDragW = controller.CurrentIslandScreenBounds.Width;
+        int expectedScaledW = IslandGeometryMath.MakeEven((int)Math.Round(primaryExpW * (144.0 / 120.0)));
+        Assert.True(rightMonExpandedDragW >= primaryExpW + 100,
+            $"Expected mixed-DPI expanded drag width to scale up on 144 DPI monitor: primary={primaryExpW}, right={rightMonExpandedDragW}");
+        Assert.InRange(Math.Abs(rightMonExpandedDragW - expectedScaledW), 0, 8); // <= 6px SnapPx(2.0 DIP) spectrum bar pixel-hint delta
+        controller.EndFloatingDragStep();
+        Assert.True(emittedCommands.TryDequeue(out _));
+
         IntPtr foregroundAfter = GetForegroundWindow();
         if (foregroundBefore != IntPtr.Zero)
         {

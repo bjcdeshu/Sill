@@ -218,6 +218,23 @@ public sealed class HoverEvadeStateMachineTests
             Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
         Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, nextTickStillScrolling.State);
         Assert.False(nextTickStillScrolling.ShouldShowInputWindow);
+
+        // 4. Transient 150ms post-click dragLocked tail blocks summon temporarily WITHOUT permanently contaminating Ctrl!
+        sm.Step(new CursorObservation(2000, 700, 800, MouseButtonDown: true, HotModifiers.None),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        sm.Step(new CursorObservation(2020, 700, 800, MouseButtonDown: false, HotModifiers.None), // mouse-up at 2020 -> dragLocked until 2170
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+
+        // Press Ctrl at 2060 (40ms after mouse-up, inside 150ms tail, mouse button NOT down): must NOT permanently contaminate!
+        var duringTail = sm.Step(new CursorObservation(2060, 900, 1340, MouseButtonDown: false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, duringTail.State);
+
+        // Once 150ms post-click tail & 120ms approach hold both elapse (at 2200), same Ctrl hold summons cleanly!
+        var summonedAfterTail = sm.Step(new CursorObservation(2200, 1280, 1410, MouseButtonDown: false, HotModifiers.Control),
+            Monitor, NarrowPill, ExpandedBox, 1.25, behavior, VanishStyle.SlideIntoBezel, false, false);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, summonedAfterTail.State);
+        Assert.True(summonedAfterTail.ShouldShowInputWindow);
     }
 
     [Fact]

@@ -249,19 +249,10 @@ public sealed class OverlayVisualRenderer : IDisposable
         _offscreenDc.SetDpi(96f, 96f);
 
         _dwriteFactory = DWrite.DWriteCreateFactory<IDWriteFactory>();
-        // RWBG WOLED protection: clearTypeLevel = 0.0f, PixelGeometry.Flat, RenderingMode.NaturalSymmetric
-        _woledDarkParams = _dwriteFactory.CreateCustomRenderingParams(
-            gamma: 1.8f,
-            enhancedContrast: 0.10f,
-            clearTypeLevel: 0.0f,
-            pixelGeometry: PixelGeometry.Flat,
-            renderingMode: RenderingMode.NaturalSymmetric);
-        _woledLightParams = _dwriteFactory.CreateCustomRenderingParams(
-            gamma: 1.8f,
-            enhancedContrast: 0.35f,
-            clearTypeLevel: 0.0f,
-            pixelGeometry: PixelGeometry.Flat,
-            renderingMode: RenderingMode.NaturalSymmetric);
+        // RWBG WOLED protection: clearTypeLevel = 0.0f, PixelGeometry.Flat, RenderingMode.NaturalSymmetric,
+        // plus IDWriteFactory1 grayscaleEnhancedContrast (0.10f Dark / 0.35f Light) so Grayscale ink strokes stay razor-sharp!
+        _woledDarkParams = CreateWoledRenderingParams(_dwriteFactory, contrast: 0.10f);
+        _woledLightParams = CreateWoledRenderingParams(_dwriteFactory, contrast: 0.35f);
 
         _wicFactory = new IWICImagingFactory();
 
@@ -1997,6 +1988,28 @@ public sealed class OverlayVisualRenderer : IDisposable
         {
             dc.TextRenderingParams = targetParams;
         }
+    }
+
+    private static IDWriteRenderingParams CreateWoledRenderingParams(IDWriteFactory dwriteFactory, float contrast)
+    {
+        using IDWriteFactory1? dwrite1 = dwriteFactory.QueryInterfaceOrNull<IDWriteFactory1>();
+        if (dwrite1 is not null)
+        {
+            return dwrite1.CreateCustomRenderingParams(
+                1.8f,
+                contrast,
+                contrast,
+                0.0f,
+                PixelGeometry.Flat,
+                RenderingMode.NaturalSymmetric);
+        }
+
+        return dwriteFactory.CreateCustomRenderingParams(
+            1.8f,
+            contrast,
+            0.0f,
+            PixelGeometry.Flat,
+            RenderingMode.NaturalSymmetric);
     }
 
     private static unsafe void DrawBlurredBitmap(ID2D1DeviceContext dc, ID2D1Bitmap1 sourceBmp, float blurSigma)

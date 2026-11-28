@@ -175,6 +175,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
     private bool _wasMiniPlayerExpanded;
     private double _latchedExpandedDesiredWidthPx;
+    private double _latchedExpandedScaleFactor = 1.0;
     private IslandLayoutMetrics? _cachedPassiveLayout;
     private PassiveLayoutCacheKey _cachedPassiveKey;
     private IslandLayoutMetrics? _cachedExpandedLayout;
@@ -700,7 +701,10 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
         if (scene.Media.Clock.State == PlayState.Paused
             && !scene.MiniPlayerExpanded
-            && !scene.InteractiveLocked)
+            && !scene.InteractiveLocked
+            && !_wasMiniPlayerExpanded
+            && !_dragCandidateDown
+            && !_isDraggingFloatingPill)
         {
             double pausedMs = Math.Max(0.0, (nowQpc - scene.Media.Clock.AtQpc) * 1000.0 / Stopwatch.Frequency);
             BehaviorSettings beh = scene.Settings.Behavior;
@@ -757,6 +761,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             _hasLastDecision = true;
             _wasMiniPlayerExpanded = false;
             _latchedExpandedDesiredWidthPx = 0.0;
+            _latchedExpandedScaleFactor = 1.0;
             _forceImmediateCursorPoll = true;
 
             _renderer.HideAndResetMotion();
@@ -832,8 +837,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             compactMode: effectiveCompactMode,
             driftOffsetPx: _currentTrackDriftPx);
 
+        double expandedDpiRatio = Math.Max(0.25, monitor.ScaleFactor) / Math.Max(0.25, _latchedExpandedScaleFactor);
         double candidateExpandedWidthPx = _wasMiniPlayerExpanded
-            ? _latchedExpandedDesiredWidthPx
+            ? _latchedExpandedDesiredWidthPx * expandedDpiRatio
             : passiveDesiredWidthPx;
 
         IslandLayoutMetrics expandedLayout = GetOrComputeLayout(
@@ -920,12 +926,14 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     ? Math.Max(0.0, curVisW - (passiveLayout.IslandCanvasPx.Width - passiveLayout.LyricViewportCanvasPx.Width))
                     : passiveDesiredWidthPx;
                 _latchedExpandedDesiredWidthPx = presentedLyricWidthPx;
+                _latchedExpandedScaleFactor = Math.Max(0.25, monitor.ScaleFactor);
+                candidateExpandedWidthPx = _latchedExpandedDesiredWidthPx;
                 expandedLayout = GetOrComputeLayout(
                     ref _cachedExpandedKey,
                     ref _cachedExpandedLayout,
                     monitor,
                     app,
-                    _latchedExpandedDesiredWidthPx,
+                    candidateExpandedWidthPx,
                     isExpanded: true,
                     hasSecondLine: hasSecondLine,
                     compactMode: false,
@@ -936,6 +944,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         {
             _wasMiniPlayerExpanded = false;
             _latchedExpandedDesiredWidthPx = 0.0;
+            _latchedExpandedScaleFactor = 1.0;
         }
 
         IslandLayoutMetrics activeLayout = decision.IsMiniPlayerExpanded ? expandedLayout : passiveLayout;
@@ -1209,8 +1218,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             {
                 _trackSequenceCounter++;
                 _lastLyricDocRef = null;
-                _wasMiniPlayerExpanded = false;
-                _latchedExpandedDesiredWidthPx = 0.0;
+                if (!_dragCandidateDown && !_isDraggingFloatingPill)
+                {
+                    _wasMiniPlayerExpanded = false;
+                    _latchedExpandedDesiredWidthPx = 0.0;
+                    _latchedExpandedScaleFactor = 1.0;
+                }
             }
 
             _currentTrackDriftPx = IslandGeometryMath.ComputeTrackDriftPx(
@@ -1668,10 +1681,15 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         for (int vk = 0x08; vk <= 0xFE; vk++)
         {
             if (vk is VK_SHIFT or VK_CONTROL or VK_MENU
+                or 0x14 /* VK_CAPITAL */
+                or (>= 0x15 and <= 0x1F) /* IME Kana/Hangul/Junja/Final/Kanji/Convert/NonConvert/Accept/ModeChange */
                 or VK_LWIN or VK_RWIN
+                or 0x90 /* VK_NUMLOCK */ or 0x91 /* VK_SCROLL */
                 or VK_LSHIFT or VK_RSHIFT
                 or VK_LCONTROL or VK_RCONTROL
-                or VK_LMENU or VK_RMENU)
+                or VK_LMENU or VK_RMENU
+                or 0xE5 /* VK_PROCESSKEY */
+                or (>= 0xF0 and <= 0xF5) /* OEM/JIS lock & toggle keys */)
             {
                 continue;
             }
@@ -1836,6 +1854,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     _hoverMachine.NotifyWheelCollapsed(nowMs, shouldEvade);
                     _wasMiniPlayerExpanded = false;
                     _latchedExpandedDesiredWidthPx = 0.0;
+                    _latchedExpandedScaleFactor = 1.0;
 
                     if (!_offscreenHeadlessMode)
                     {
@@ -1884,6 +1903,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     _hoverMachine.NotifyPointerLeftInputWindow(nowMs, shouldEvade);
                     _wasMiniPlayerExpanded = false;
                     _latchedExpandedDesiredWidthPx = 0.0;
+                    _latchedExpandedScaleFactor = 1.0;
                 }
 
                 _forceImmediateCursorPoll = true;
@@ -1986,8 +2006,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
         OverlayScene effScene = ApplyEffectiveFloatingOverride(_activeScene, GetNowMsQpc(Stopwatch.GetTimestamp()));
         MonitorDescriptor mon = IslandGeometryMath.ResolveTargetMonitor(effScene.Environment, effScene.Settings.Appearance);
+        double latchedDpiRatio = Math.Max(0.25, mon.ScaleFactor) / Math.Max(0.25, _latchedExpandedScaleFactor);
         double latchedWidth = _latchedExpandedDesiredWidthPx > 0.0
-            ? _latchedExpandedDesiredWidthPx
+            ? _latchedExpandedDesiredWidthPx * latchedDpiRatio
             : Math.Max((_renderer.CurrentMeasuredLine?.EffectiveContentWidthPx ?? 120f) + 12.0, _hoverMachine.SongWideMaxWidthPx);
 
         IslandLayoutMetrics expanded = IslandGeometryMath.ComputeLayout(
