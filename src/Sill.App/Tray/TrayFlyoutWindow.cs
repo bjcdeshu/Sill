@@ -169,6 +169,9 @@ public sealed class TrayFlyoutWindow : IDisposable
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
+    private static extern IntPtr SetFocus(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr BeginPaint(IntPtr hWnd, out PAINTSTRUCT lpPaint);
 
     [DllImport("user32.dll")]
@@ -263,6 +266,7 @@ public sealed class TrayFlyoutWindow : IDisposable
     private bool _mouseTrackingActive;
     private int? _dragSliderPercent;
     private int? _pendingWheelPercent;
+    private System.Threading.Tasks.Task? _lastOpacityCommitTask;
     private Func<AppearanceSettings, AppearanceSettings>? _ownedTransientMutator;
     private int _wheelDeltaAccumulator;
     private bool _wheelCommitTimerArmed;
@@ -362,7 +366,11 @@ public sealed class TrayFlyoutWindow : IDisposable
 
         ShowWindow(_hwnd, SW_SHOW);
         bool activated = SetForegroundWindow(_hwnd) && GetForegroundWindow() == _hwnd;
-        if (!activated && !_outsideClickTimerArmed)
+        if (activated)
+        {
+            SetFocus(_hwnd);
+        }
+        else if (!_outsideClickTimerArmed)
         {
             // Fallback light-dismiss watcher when Windows foreground lock blocks SetForegroundWindow
             _outsideMouseWasDownOnArm = IsAnyMouseButtonDown();
@@ -582,8 +590,9 @@ public sealed class TrayFlyoutWindow : IDisposable
                 if (state == WA_INACTIVE && !_closing)
                 {
                     _messageWindow.Post(() => Close(TrayFlyoutCloseReason.Deactivated));
+                    return IntPtr.Zero;
                 }
-                return IntPtr.Zero;
+                break;
             }
 
             case WM_TIMER:
@@ -964,7 +973,7 @@ public sealed class TrayFlyoutWindow : IDisposable
         Func<AppearanceSettings, AppearanceSettings> pinnedMutator = InstallTransientOpacityMutator(clamped);
 
         long commitSeq = Interlocked.Increment(ref _opacityCommitSeq);
-        _ = CommitOpacityAndClearTransientAsync(clamped, commitSeq, pinnedMutator);
+        _lastOpacityCommitTask = CommitOpacityAndClearTransientAsync(clamped, commitSeq, pinnedMutator);
     }
 
     private async System.Threading.Tasks.Task CommitOpacityAndClearTransientAsync(
@@ -1133,15 +1142,29 @@ public sealed class TrayFlyoutWindow : IDisposable
             {
                 int? pendingWheelBeforeQuit = _pendingWheelPercent;
                 _pendingWheelPercent = null;
+                System.Threading.Tasks.Task? inFlightCommit = _lastOpacityCommitTask;
                 Close(TrayFlyoutCloseReason.ActionNavigated);
-                _ = FlushPendingOpacityThenQuitAsync(pendingWheelBeforeQuit);
+                _ = FlushPendingOpacityThenQuitAsync(pendingWheelBeforeQuit, _lastOpacityCommitTask ?? inFlightCommit);
                 break;
             }
         }
     }
 
-    private async System.Threading.Tasks.Task FlushPendingOpacityThenQuitAsync(int? pendingWheelPercent)
+    private async System.Threading.Tasks.Task FlushPendingOpacityThenQuitAsync(
+        int? pendingWheelPercent,
+        System.Threading.Tasks.Task? inFlightCommit)
     {
+        if (inFlightCommit is not null)
+        {
+            try
+            {
+                await inFlightCommit.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
         if (pendingWheelPercent is int pct)
         {
             int clamped = Math.Clamp(pct, 0, 100);

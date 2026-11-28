@@ -740,7 +740,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             }
         }
 
-        bool suppressed = IsSceneSuppressed(scene) || autoHidePaused;
+        bool deferPauseSuppression = _wasMiniPlayerExpanded || _dragCandidateDown || _isDraggingFloatingPill;
+        bool suppressed = IsSceneSuppressed(scene, deferPauseSuppression) || autoHidePaused;
         if (suppressed)
         {
             CancelActiveDragIfAny();
@@ -1640,9 +1641,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         }
     }
 
-    private static bool IsSceneSuppressed(OverlayScene scene)
+    private static bool IsSceneSuppressed(OverlayScene scene, bool deferPausedTimeout = false)
     {
-        if (scene.Suppression != SuppressionFlags.None) return true;
+        SuppressionFlags effectiveSuppression = deferPausedTimeout
+            ? (scene.Suppression & ~SuppressionFlags.PausedTimeout)
+            : scene.Suppression;
+        if (effectiveSuppression != SuppressionFlags.None) return true;
         if (!scene.Environment.IsDisplayOn || scene.Environment.IsSessionLocked) return true;
         if (scene.Settings.Behavior.HideInFullscreen && scene.Environment.IsTargetFullscreen) return true;
         if (scene.Media.Track is null && !scene.MiniPlayerExpanded && !scene.InteractiveLocked) return true;

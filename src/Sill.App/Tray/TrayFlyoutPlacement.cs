@@ -137,16 +137,31 @@ public static class TrayFlyoutPlacement
     {
         uint dpi = rawDpi > 0 ? rawDpi : 96u;
         double s = dpi / 96.0;
-        int availW = Math.Max(100, workBounds.Width - 12);
-        int availH = Math.Max(100, workBounds.Height - 12);
-        if ((int)Math.Ceiling(FlyoutWidthDip * s) <= availW &&
-            (int)Math.Ceiling(FlyoutHeightDip * s) <= availH)
+        double totalWidthDip = FlyoutWidthDip + 2.0 * ScreenMarginDip;
+        double totalHeightDip = FlyoutHeightDip + 2.0 * ScreenMarginDip;
+        int availW = Math.Max(100, workBounds.Width);
+        int availH = Math.Max(100, workBounds.Height);
+        int rawMarginPx = (int)Math.Round(ScreenMarginDip * s);
+        if ((int)Math.Ceiling(FlyoutWidthDip * s) + 2 * rawMarginPx <= availW &&
+            (int)Math.Ceiling(FlyoutHeightDip * s) + 2 * rawMarginPx <= availH)
         {
             return dpi;
         }
 
-        double fitScale = Math.Min(availW / FlyoutWidthDip, availH / FlyoutHeightDip);
+        double fitScale = Math.Min(availW / totalWidthDip, availH / totalHeightDip);
         uint clampedDpi = (uint)Math.Floor(fitScale * 96.0);
+        while (clampedDpi > 96u)
+        {
+            double cs = clampedDpi / 96.0;
+            int cm = (int)Math.Round(ScreenMarginDip * cs);
+            if ((int)Math.Ceiling(FlyoutWidthDip * cs) + 2 * cm <= availW &&
+                (int)Math.Ceiling(FlyoutHeightDip * cs) + 2 * cm <= availH)
+            {
+                break;
+            }
+            clampedDpi--;
+        }
+
         return Math.Clamp(clampedDpi, 96u, dpi);
     }
 
