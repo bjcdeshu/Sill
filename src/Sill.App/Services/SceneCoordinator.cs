@@ -431,6 +431,34 @@ public sealed class SceneCoordinator : IDisposable
         }
     }
 
+    /// <summary>
+    /// Clears the in-memory transient appearance override only if <paramref name="expectedMutator"/> is still
+    /// the active mutator, preventing a closed flyout's late async commit from wiping a newer flyout's live drag.
+    /// </summary>
+    public bool ClearTransientAppearanceIfCurrent(Func<AppearanceSettings, AppearanceSettings>? expectedMutator)
+    {
+        if (_disposed || expectedMutator is null)
+        {
+            return false;
+        }
+
+        bool cleared = false;
+        lock (_stateLock)
+        {
+            if (ReferenceEquals(_transientAppearanceMutator, expectedMutator))
+            {
+                _transientAppearanceMutator = null;
+                cleared = true;
+            }
+        }
+
+        if (cleared)
+        {
+            PublishSceneAndSyncSpectrum();
+        }
+        return cleared;
+    }
+
     public async Task<AppSettings> UpdateSettingsAsync(Func<AppSettings, AppSettings> mutator, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(mutator);
@@ -675,7 +703,7 @@ public sealed class SceneCoordinator : IDisposable
                 IReadOnlyDictionary<string, TrackPreference> proposedOverrides;
                 if (catalogOnlyRetry)
                 {
-                    proposedSettings = baseline.Settings;
+                    proposedSettings = sanitizedBaseline.Settings;
                     var mergedOverrides = new Dictionary<string, TrackPreference>(baseline.TrackOverrides, StringComparer.Ordinal);
                     foreach (KeyValuePair<string, TrackPreference> kv in preview.ProposedState.TrackOverrides)
                     {

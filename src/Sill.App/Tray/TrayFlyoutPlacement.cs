@@ -133,6 +133,23 @@ public static class TrayFlyoutPlacement
         return TrayAnchorEdge.Left;
     }
 
+    public static uint ComputeEffectiveDpi(RectPx workBounds, uint rawDpi)
+    {
+        uint dpi = rawDpi > 0 ? rawDpi : 96u;
+        double s = dpi / 96.0;
+        int availW = Math.Max(100, workBounds.Width - 12);
+        int availH = Math.Max(100, workBounds.Height - 12);
+        if ((int)Math.Ceiling(FlyoutWidthDip * s) <= availW &&
+            (int)Math.Ceiling(FlyoutHeightDip * s) <= availH)
+        {
+            return dpi;
+        }
+
+        double fitScale = Math.Min(availW / FlyoutWidthDip, availH / FlyoutHeightDip);
+        uint clampedDpi = (uint)Math.Floor(fitScale * 96.0);
+        return Math.Clamp(clampedDpi, 96u, dpi);
+    }
+
     public static RectPx ComputeBounds(
         RectPx? notifyIconRect,
         (int X, int Y) cursorPx,
@@ -141,7 +158,8 @@ public static class TrayFlyoutPlacement
         uint dpi,
         out TrayAnchorEdge chosenEdge)
     {
-        double s = (dpi > 0 ? dpi : 96u) / 96.0;
+        uint effectiveDpi = ComputeEffectiveDpi(workBounds, dpi);
+        double s = effectiveDpi / 96.0;
         int w = (int)Math.Ceiling(FlyoutWidthDip * s);
         int h = (int)Math.Ceiling(FlyoutHeightDip * s);
         int margin = (int)Math.Round(ScreenMarginDip * s);
@@ -238,7 +256,8 @@ public static class TrayFlyoutPlacement
             }
         }
 
-        dpiOut = dpi;
-        return ComputeBounds(iconRect, (cursor.X, cursor.Y), monBounds, workBounds, dpi, out _);
+        uint effectiveDpi = ComputeEffectiveDpi(workBounds, dpi);
+        dpiOut = effectiveDpi;
+        return ComputeBounds(iconRect, (cursor.X, cursor.Y), monBounds, workBounds, effectiveDpi, out _);
     }
 }

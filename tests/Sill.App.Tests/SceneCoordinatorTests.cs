@@ -769,6 +769,16 @@ public sealed class SceneCoordinatorTests
         Assert.Equal(35, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
         Assert.Equal(persistedRevBeforeDrag, lyrics.StoredState.Revision);
 
+        // Owner-scoped ClearTransientAppearanceIfCurrent protects a newer flyout's active mutator from stale cleanup!
+        Func<AppearanceSettings, AppearanceSettings> flyoutAMutator = a => a with { GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, 60) };
+        Func<AppearanceSettings, AppearanceSettings> flyoutBMutator = a => a with { GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, 82) };
+        coordinator.SetTransientAppearance(flyoutAMutator);
+        coordinator.SetTransientAppearance(flyoutBMutator);
+        Assert.False(coordinator.ClearTransientAppearanceIfCurrent(flyoutAMutator));
+        Assert.Equal(82, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
+        Assert.True(coordinator.ClearTransientAppearanceIfCurrent(flyoutBMutator));
+        Assert.Equal(35, SillTheme.GlassOpacityPercent(coordinator.CurrentScene.Settings.Appearance.GlassTintArgb));
+
         // Verify custom user opacity (e.g. 72%) and custom RGB (0x8A223344) on SchemaVersion 2 are preserved verbatim!
         UserState customOpacityV2 = SceneCoordinator.UpgradeAndSanitizeState(new UserState(
             SchemaVersion: 2,

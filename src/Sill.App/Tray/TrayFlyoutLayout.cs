@@ -129,8 +129,62 @@ public static class TrayFlyoutLayout
         return Math.Clamp((int)MathF.Round(raw), 0, 100);
     }
 
+    private static readonly TrayFlyoutHitTarget[] KeyboardFocusOrder =
+    {
+        TrayFlyoutHitTarget.VisibilityToggle,
+        TrayFlyoutHitTarget.ThemeSystem,
+        TrayFlyoutHitTarget.ThemeLight,
+        TrayFlyoutHitTarget.ThemeDark,
+        TrayFlyoutHitTarget.NowPlayingSearch,
+        TrayFlyoutHitTarget.TransportPrevious,
+        TrayFlyoutHitTarget.TransportPlayPause,
+        TrayFlyoutHitTarget.TransportNext,
+        TrayFlyoutHitTarget.DockBottom,
+        TrayFlyoutHitTarget.DockTop,
+        TrayFlyoutHitTarget.DockFloating,
+        TrayFlyoutHitTarget.ResetFloatingPosition,
+        TrayFlyoutHitTarget.OpacitySlider,
+        TrayFlyoutHitTarget.ChipTwoLineTranslation,
+        TrayFlyoutHitTarget.ChipGlassBlur,
+        TrayFlyoutHitTarget.ChipRefreshLyrics,
+        TrayFlyoutHitTarget.OffsetMinus100,
+        TrayFlyoutHitTarget.OffsetReset,
+        TrayFlyoutHitTarget.OffsetPlus100,
+        TrayFlyoutHitTarget.FooterOpenSettings,
+        TrayFlyoutHitTarget.FooterQuit
+    };
+
     public static bool IsPointInOpacityRow(float xDip, float yDip) =>
         Contains(OpacityRowRect, xDip, yDip);
+
+    public static TrayFlyoutHitTarget StepKeyboardTarget(
+        TrayFlyoutHitTarget current,
+        bool reverse,
+        bool isFloatingDock,
+        bool hasActiveSession)
+    {
+        int n = KeyboardFocusOrder.Length;
+        int curIdx = Array.IndexOf(KeyboardFocusOrder, current);
+        int step = reverse ? -1 : 1;
+        int idx = curIdx < 0
+            ? (reverse ? n - 1 : 0)
+            : (curIdx + step + n) % n;
+
+        for (int attempt = 0; attempt < n; attempt++)
+        {
+            TrayFlyoutHitTarget candidate = KeyboardFocusOrder[idx];
+            bool skipped =
+                (candidate == TrayFlyoutHitTarget.ResetFloatingPosition && !isFloatingDock) ||
+                ((candidate is TrayFlyoutHitTarget.TransportPrevious or TrayFlyoutHitTarget.TransportPlayPause or TrayFlyoutHitTarget.TransportNext) && !hasActiveSession);
+            if (!skipped)
+            {
+                return candidate;
+            }
+            idx = (idx + step + n) % n;
+        }
+
+        return TrayFlyoutHitTarget.FooterOpenSettings;
+    }
 
     public static TrayFlyoutHitTarget HitTest(float xDip, float yDip, bool isFloatingDock)
     {

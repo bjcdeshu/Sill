@@ -127,6 +127,7 @@ public sealed class SystemTrayController : IDisposable
 
     private TrayFlyoutWindow? _activeFlyout;
     private long _lastDeactivatedCloseTick = -10_000;
+    private long _lastCheckedEnvRevision = -1;
     private bool _suppressNextLeftButtonUp;
     private bool _iconAdded;
     private bool _lastDimmedState;
@@ -142,6 +143,7 @@ public sealed class SystemTrayController : IDisposable
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
         _hotkeyManager = hotkeyManager ?? throw new ArgumentNullException(nameof(hotkeyManager));
 
+        _lastCheckedEnvRevision = _coordinator.CurrentScene.Environment.Revision;
         _renderedIconSizePx = QuerySmallIconSizePx();
         _activeIcon = SillVectorIconFactory.CreateTrayIcon(_renderedIconSizePx, dimmed: false);
         _dimmedIcon = SillVectorIconFactory.CreateTrayIcon(_renderedIconSizePx, dimmed: true);
@@ -237,15 +239,27 @@ public sealed class SystemTrayController : IDisposable
         return true;
     }
 
-    private void OnScenePublished(OverlayScene _)
+    private void OnScenePublished(OverlayScene scene)
     {
         if (_disposed)
         {
             return;
         }
+        long envRev = scene.Environment.Revision;
         _messageWindow.Post(() =>
         {
-            bool dpiChanged = EnsureIconsMatchCurrentDpi(out SafeIconHandle[]? stale);
+            if (_disposed)
+            {
+                return;
+            }
+
+            bool dpiChanged = false;
+            SafeIconHandle[]? stale = null;
+            if (envRev != _lastCheckedEnvRevision)
+            {
+                _lastCheckedEnvRevision = envRev;
+                dpiChanged = EnsureIconsMatchCurrentDpi(out stale);
+            }
             AddOrModifyTrayIcon(forceReAdd: false, forceIconRefresh: dpiChanged);
             if (stale is not null)
             {
@@ -409,6 +423,7 @@ public sealed class SystemTrayController : IDisposable
     {
         TrayFlyoutWindow? existing = _activeFlyout;
         _activeFlyout = null;
+        existing?.Close(TrayFlyoutCloseReason.Explicit);
         existing?.Dispose();
     }
 

@@ -60,8 +60,13 @@ public sealed class TrayFlyoutWindow : IDisposable
     private const int VK_LBUTTON = 0x01;
     private const int VK_RBUTTON = 0x02;
     private const int VK_MBUTTON = 0x04;
-    private const int VK_ESCAPE = 0x1B;
+    private const int VK_TAB = 0x09;
+    private const int VK_RETURN = 0x0D;
     private const int VK_SHIFT = 0x10;
+    private const int VK_ESCAPE = 0x1B;
+    private const int VK_SPACE = 0x20;
+    private const int VK_LEFT = 0x25;
+    private const int VK_RIGHT = 0x27;
     private const uint TME_LEAVE = 0x00000002;
     private const uint CS_DBLCLKS = 0x0008;
 
@@ -258,6 +263,7 @@ public sealed class TrayFlyoutWindow : IDisposable
     private bool _mouseTrackingActive;
     private int? _dragSliderPercent;
     private int? _pendingWheelPercent;
+    private Func<AppearanceSettings, AppearanceSettings>? _ownedTransientMutator;
     private int _wheelDeltaAccumulator;
     private bool _wheelCommitTimerArmed;
     private bool _outsideClickTimerArmed;
@@ -385,7 +391,7 @@ public sealed class TrayFlyoutWindow : IDisposable
         else if (_dragSliderPercent.HasValue)
         {
             _dragSliderPercent = null;
-            _coordinator.SetTransientAppearance(null);
+            ClearOwnedTransientMutator();
         }
 
         Dispose();
@@ -532,6 +538,18 @@ public sealed class TrayFlyoutWindow : IDisposable
             return DefWindowProcW(hWnd, msg, wParam, lParam);
         }
 
+        try
+        {
+            return WndProcCore(hWnd, msg, wParam, lParam);
+        }
+        catch
+        {
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
+    }
+
+    private IntPtr WndProcCore(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
         switch (msg)
         {
             case WM_ERASEBKGND:
@@ -600,7 +618,7 @@ public sealed class TrayFlyoutWindow : IDisposable
                         _hover = _hover with { IsDraggingSlider = false, Pressed = TrayFlyoutHitTarget.None };
                         _dragSliderPercent = null;
                         ReleaseCapture();
-                        _coordinator.SetTransientAppearance(null);
+                        ClearOwnedTransientMutator();
                         RefreshModelFromCoordinator();
                     }
                     else
@@ -608,6 +626,49 @@ public sealed class TrayFlyoutWindow : IDisposable
                         _messageWindow.Post(() => Close(TrayFlyoutCloseReason.EscapeKey));
                     }
                     return IntPtr.Zero;
+                }
+
+                if (!_hover.IsDraggingSlider)
+                {
+                    if (vk == VK_TAB)
+                    {
+                        bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                        TrayFlyoutHitTarget nextFocus = TrayFlyoutLayout.StepKeyboardTarget(
+                            _hover.Hovered,
+                            reverse: shiftHeld,
+                            _model.ShowResetFloatingButton,
+                            _model.HasActiveSession);
+                        _hover = _hover with { Hovered = nextFocus, Pressed = TrayFlyoutHitTarget.None };
+                        InvalidateRect(hWnd, IntPtr.Zero, false);
+                        return IntPtr.Zero;
+                    }
+
+                    if ((vk == VK_LEFT || vk == VK_RIGHT) && _hover.Hovered == TrayFlyoutHitTarget.OpacitySlider)
+                    {
+                        DisarmWheelCommitTimer();
+                        int basePct = _pendingWheelPercent ?? _model.GlassOpacityPercent;
+                        int delta = vk == VK_LEFT ? -5 : 5;
+                        CommitOpacityPercent(Math.Clamp(basePct + delta, 0, 100));
+                        return IntPtr.Zero;
+                    }
+
+                    if (vk == VK_RETURN || vk == VK_SPACE)
+                    {
+                        if (_hover.Hovered == TrayFlyoutHitTarget.OpacitySlider)
+                        {
+                            return IntPtr.Zero;
+                        }
+                        if (_hover.Hovered != TrayFlyoutHitTarget.None)
+                        {
+                            ExecuteHitAction(_hover.Hovered);
+                            return IntPtr.Zero;
+                        }
+                        if (vk == VK_SPACE && _model.HasActiveSession)
+                        {
+                            _ = _coordinator.HandleCommandAsync(new AppCommand(AppCommandKind.PlayPause));
+                            return IntPtr.Zero;
+                        }
+                    }
                 }
                 break;
             }
@@ -743,7 +804,7 @@ public sealed class TrayFlyoutWindow : IDisposable
 
                 float xDip = (float)(pt.X / _dpiScale);
                 float yDip = (float)(pt.Y / _dpiScale);
-                if (!_hover.IsDraggingSlider && !TrayFlyoutLayout.IsPointInOpacityRow(xDip, yDip))
+                if (_hover.IsDraggingSlider || !TrayFlyoutLayout.IsPointInOpacityRow(xDip, yDip))
                 {
                     return IntPtr.Zero;
                 }
@@ -766,11 +827,7 @@ public sealed class TrayFlyoutWindow : IDisposable
                         };
                         InvalidateRect(hWnd, IntPtr.Zero, false);
 
-                        int captured = nextPct;
-                        _coordinator.SetTransientAppearance(a => a with
-                        {
-                            GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, captured)
-                        });
+                        InstallTransientOpacityMutator(nextPct);
 
                         SetTimer(hWnd, TimerWheelCommitId, 220u, IntPtr.Zero);
                         _wheelCommitTimerArmed = true;
@@ -839,6 +896,28 @@ public sealed class TrayFlyoutWindow : IDisposable
         _outsideClickTimerArmed = false;
     }
 
+    private Func<AppearanceSettings, AppearanceSettings> InstallTransientOpacityMutator(int pct)
+    {
+        int captured = Math.Clamp(pct, 0, 100);
+        Func<AppearanceSettings, AppearanceSettings> mutator = a => a with
+        {
+            GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, captured)
+        };
+        _ownedTransientMutator = mutator;
+        _coordinator.SetTransientAppearance(mutator);
+        return mutator;
+    }
+
+    private void ClearOwnedTransientMutator()
+    {
+        Func<AppearanceSettings, AppearanceSettings>? owned = _ownedTransientMutator;
+        _ownedTransientMutator = null;
+        if (owned is not null)
+        {
+            _coordinator.ClearTransientAppearanceIfCurrent(owned);
+        }
+    }
+
     private void UpdateSliderDragLive(int pct, bool forceImmediate = false)
     {
         if (_dragSliderPercent == pct && !forceImmediate)
@@ -862,11 +941,7 @@ public sealed class TrayFlyoutWindow : IDisposable
         if (forceImmediate || dtMs >= 8.0) // <= 120Hz in-memory preview throttle, zero disk fsync!
         {
             _lastTransientPublishQpc = nowQpc;
-            int captured = pct;
-            _coordinator.SetTransientAppearance(a => a with
-            {
-                GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, captured)
-            });
+            InstallTransientOpacityMutator(pct);
         }
     }
 
@@ -885,17 +960,17 @@ public sealed class TrayFlyoutWindow : IDisposable
             InvalidateRect(_hwnd, IntPtr.Zero, false);
         }
 
-        // Keep transient preview pinned at clamped value while async commit writes to disk so zero snapback frame occurs
-        _coordinator.SetTransientAppearance(a => a with
-        {
-            GlassTintArgb = SillTheme.WithGlassOpacityPercent(a.GlassTintArgb, clamped)
-        });
+        // Keep owner-scoped transient preview pinned at clamped value while async commit writes to disk
+        Func<AppearanceSettings, AppearanceSettings> pinnedMutator = InstallTransientOpacityMutator(clamped);
 
         long commitSeq = Interlocked.Increment(ref _opacityCommitSeq);
-        _ = CommitOpacityAndClearTransientAsync(clamped, commitSeq);
+        _ = CommitOpacityAndClearTransientAsync(clamped, commitSeq, pinnedMutator);
     }
 
-    private async System.Threading.Tasks.Task CommitOpacityAndClearTransientAsync(int clamped, long commitSeq)
+    private async System.Threading.Tasks.Task CommitOpacityAndClearTransientAsync(
+        int clamped,
+        long commitSeq,
+        Func<AppearanceSettings, AppearanceSettings> pinnedMutator)
     {
         try
         {
@@ -909,7 +984,7 @@ public sealed class TrayFlyoutWindow : IDisposable
         }
         finally
         {
-            // Marshal back to StaMessageWindow thread and verify commit generation so rapid commits never snap back!
+            // Marshal back to StaMessageWindow thread and verify commit generation + exact owned mutator reference!
             if (commitSeq == Volatile.Read(ref _opacityCommitSeq))
             {
                 try
@@ -920,13 +995,17 @@ public sealed class TrayFlyoutWindow : IDisposable
                             _dragSliderPercent is null &&
                             _pendingWheelPercent is null)
                         {
-                            _coordinator.SetTransientAppearance(null);
+                            if (ReferenceEquals(_ownedTransientMutator, pinnedMutator))
+                            {
+                                _ownedTransientMutator = null;
+                            }
+                            _coordinator.ClearTransientAppearanceIfCurrent(pinnedMutator);
                         }
                     });
                 }
                 catch
                 {
-                    _coordinator.SetTransientAppearance(null);
+                    _coordinator.ClearTransientAppearanceIfCurrent(pinnedMutator);
                 }
             }
         }
@@ -1147,7 +1226,7 @@ public sealed class TrayFlyoutWindow : IDisposable
         {
             _dragSliderPercent = null;
             _pendingWheelPercent = null;
-            try { _coordinator.SetTransientAppearance(null); } catch { }
+            try { ClearOwnedTransientMutator(); } catch { }
         }
 
         _coverBitmap?.Dispose();

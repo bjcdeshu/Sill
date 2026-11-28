@@ -202,7 +202,7 @@ public sealed class AboutPage : IStudioPage
                 return clean;
             }
         }
-        return "0.2.0";
+        return "0.3.0";
     }
 
     private void RefreshDiagnostics(OverlayScene scene)

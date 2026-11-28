@@ -593,7 +593,11 @@ public sealed class MiniStagePreview : Border, IDisposable
                 return;
             }
 
-            _demoPlaying = false;
+            if (_demoPlaying)
+            {
+                _demoPlaying = false;
+                DemoFinished?.Invoke();
+            }
             _evadeProgress = 0.0;
             _isDragging = true;
             _dragGrabOffset = new WpfPoint(pt.X - _curX, pt.Y - _curY);

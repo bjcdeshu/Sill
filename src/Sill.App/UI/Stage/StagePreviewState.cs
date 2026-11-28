@@ -60,12 +60,7 @@ public sealed record StagePreviewState(
         bool isLightDesktop = appearance.Theme == ThemeMode.System
             ? environment.AppsUseLightTheme
             : isLightIsland;
-        bool isLightTaskbar = appearance.Theme switch
-        {
-            ThemeMode.Light => true,
-            ThemeMode.Dark => false,
-            _ => environment.SystemUsesLightTheme
-        };
+        bool isLightTaskbar = environment.SystemUsesLightTheme;
 
         (StageTaskbarEdge tbEdge, double tbThick) = MiniStageMath.DetectTaskbarCue(environment.TargetMonitor);
 

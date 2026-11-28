@@ -161,6 +161,21 @@ public sealed class TrayAndBrandingTests
         Assert.Equal(2400, fallbackAnchor.Left);
         Assert.Equal(12, fallbackAnchor.Top);
 
+        // 3b. Extreme 400% (384 DPI) scaling on 1080p work-area clamps effective DPI so entire 344x340 DIP card fits inside workBounds!
+        var work1080 = new RectPx(0, 0, 1920, 1020);
+        uint clampedDpi = TrayFlyoutPlacement.ComputeEffectiveDpi(work1080, 384u);
+        Assert.InRange(clampedDpi, 96u, 288u);
+        RectPx extremeBounds = TrayFlyoutPlacement.ComputeBounds(null, (1800, 1000), new RectPx(0, 0, 1920, 1080), work1080, 384u, out _);
+        Assert.True(extremeBounds.Width <= work1080.Width - 12);
+        Assert.True(extremeBounds.Height <= work1080.Height - 12);
+
+        // 3c. Keyboard Tab / Shift+Tab focus order skips ResetFloatingPosition when docked and includes it when Floating
+        Assert.Equal(TrayFlyoutHitTarget.VisibilityToggle, TrayFlyoutLayout.StepKeyboardTarget(TrayFlyoutHitTarget.None, reverse: false, isFloatingDock: false, hasActiveSession: true));
+        Assert.Equal(TrayFlyoutHitTarget.FooterQuit, TrayFlyoutLayout.StepKeyboardTarget(TrayFlyoutHitTarget.None, reverse: true, isFloatingDock: false, hasActiveSession: true));
+        Assert.Equal(TrayFlyoutHitTarget.OpacitySlider, TrayFlyoutLayout.StepKeyboardTarget(TrayFlyoutHitTarget.DockFloating, reverse: false, isFloatingDock: false, hasActiveSession: true));
+        Assert.Equal(TrayFlyoutHitTarget.ResetFloatingPosition, TrayFlyoutLayout.StepKeyboardTarget(TrayFlyoutHitTarget.DockFloating, reverse: false, isFloatingDock: true, hasActiveSession: true));
+        Assert.Equal(TrayFlyoutHitTarget.DockBottom, TrayFlyoutLayout.StepKeyboardTarget(TrayFlyoutHitTarget.NowPlayingSearch, reverse: false, isFloatingDock: false, hasActiveSession: false));
+
         // 4. Layout Hit-Testing across all 7 rows + Floating inline reset button + Slider snap stops
         Assert.Equal(TrayFlyoutHitTarget.VisibilityToggle, TrayFlyoutLayout.HitTest(88f, 26f, isFloatingDock: false));
         Assert.Equal(TrayFlyoutHitTarget.VisibilityToggle, TrayFlyoutLayout.HitTest(136f, 26f, isFloatingDock: false));

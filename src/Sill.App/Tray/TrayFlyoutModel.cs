@@ -86,7 +86,7 @@ public sealed record TrayFlyoutModel(
 
         bool twoLineTrans = app.TwoLines && !app.HideTranslation && app.Secondary == SecondLineMode.Translation;
 
-        int offsetMs = hasTrack ? scene.TrackOffsetMs : scene.Settings.Lyrics.GlobalOffsetMs;
+        int offsetMs = track is not null ? scene.TrackOffsetMs : scene.Settings.Lyrics.GlobalOffsetMs;
         string offsetReadout = FormatOffsetSeconds(offsetMs);
 
         return new TrayFlyoutModel(
@@ -110,7 +110,7 @@ public sealed record TrayFlyoutModel(
             GlassBlurEnabled: app.GlassBlurEnabled,
             OffsetMs: offsetMs,
             OffsetReadout: offsetReadout,
-            IsGlobalOffset: !hasTrack);
+            IsGlobalOffset: track is null);
     }
 
     public static string FormatOpacityReadout(int percent)
