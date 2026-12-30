@@ -283,4 +283,121 @@ public sealed class ParsersAndCryptoTests
         Assert.NotNull(instDoc);
         Assert.Equal(SyncLevel.Instrumental, instDoc!.Sync);
     }
+
+    [Fact]
+    public void QrcParser_ExtractsFullLyricContentWhenLyricsOrOtherAttributesContainSelfClosingSlashAngle()
+    {
+        // 1. Standard <QrcInfos> with kaomoji "(/>_<)/", "<love/>", trailing attributes containing "/>", and unescaped quotes
+        const string qrcXmlWithSlashAngle = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <QrcInfos>
+              <LyricInfo LyricCount="1">
+                <Lyric_1 LyricContent="[ti:符号测试]
+            [offset:0]
+            [0,1200]颜文字(0,500)(/>_<)/(500,700)
+            [1500,1400]Rock & "Roll" /> 闭合符号(1500,1400)" ExtraAttr="meta/>tag" LyricType="1"/>
+              </LyricInfo>
+            </QrcInfos>
+            """;
+
+        const string romaXmlWithSlashAngle = """
+            <QrcInfos>
+              <LyricInfo LyricCount="1">
+                <Lyric_1 LyricType='1' LyricContent='[0,1200]kaomoji /> roma(0,1200)
+            [1500,1400]rock and roll(1500,1400)'/>
+              </LyricInfo>
+            </QrcInfos>
+            """;
+
+        string encryptedMainHex = QrcDecrypter.EncryptToHex(qrcXmlWithSlashAngle);
+        string encryptedRomaHex = QrcDecrypter.EncryptToHex(romaXmlWithSlashAngle);
+        string envelope = $"""
+            <qqlyric>
+              <content><![CDATA[{encryptedMainHex}]]></content>
+              <contentroma><![CDATA[{encryptedRomaHex}]]></contentroma>
+            </qqlyric>
+            """;
+
+        var src = new SourceRef(LyricProvider.QQMusic, "002xyz:123456");
+        LyricDocument? doc = QrcParser.Parse(envelope, src);
+
+        Assert.NotNull(doc);
+        Assert.Equal(SyncLevel.SyllableSynced, doc!.Sync);
+        Assert.Equal(2, doc.Lines.Count);
+
+        Assert.Equal("颜文字(/>_<)/", doc.Lines[0].Text);
+        Assert.Equal("kaomoji /> roma", doc.Lines[0].Romanization);
+        Assert.Equal(2, doc.Lines[0].Syllables.Count);
+
+        Assert.Equal("Rock & \"Roll\" /> 闭合符号", doc.Lines[1].Text);
+        Assert.Equal("rock and roll", doc.Lines[1].Romanization);
+        Assert.Equal(1_500, doc.Lines[1].StartMs);
+        Assert.Equal(2_900, doc.Lines[1].EndMs);
+    }
+
+    [Fact]
+    public void LrcParser_MergesZeroMillisecondBilingualLines_WithoutMergingDistinctClampedOffsetLines()
+    {
+        var src = new SourceRef(LyricProvider.NetEase, "zero-ms-bilingual");
+
+        // 1. Opening [00:00.00] original + [00:00.00] translation (both plain and enhanced word-synced)
+        const string zeroSecBilingual = """
+            [00:00.00]First breath at zero
+            [00:00.00]零秒起唱的双语译文
+            [00:03.20]Second line
+            [00:03.20]第二句译文
+            """;
+
+        LyricDocument? plainDoc = LrcParser.Parse(zeroSecBilingual, src);
+        Assert.NotNull(plainDoc);
+        Assert.Equal(2, plainDoc!.Lines.Count);
+        Assert.Equal(0, plainDoc.Lines[0].StartMs);
+        Assert.Equal("First breath at zero", plainDoc.Lines[0].Text);
+        Assert.Equal("零秒起唱的双语译文", plainDoc.Lines[0].Translation);
+        Assert.Equal(3_200, plainDoc.Lines[0].EndMs);
+        Assert.Equal("Second line", plainDoc.Lines[1].Text);
+        Assert.Equal("第二句译文", plainDoc.Lines[1].Translation);
+
+        const string enhancedZeroSec = """
+            [00:00.00]<00:00.00>Wake <00:00.60>up<00:01.20>
+            [00:00.00]醒来吧
+            [00:02.00] placeholder-check
+            [00:02.00]//
+            """;
+
+        LyricDocument? enhancedDoc = LrcParser.Parse(enhancedZeroSec, src);
+        Assert.NotNull(enhancedDoc);
+        Assert.Equal(SyncLevel.SyllableSynced, enhancedDoc!.Sync);
+        Assert.Equal(2, enhancedDoc.Lines.Count);
+        Assert.Equal(0, enhancedDoc.Lines[0].StartMs);
+        Assert.Equal("Wake up", enhancedDoc.Lines[0].Text);
+        Assert.Equal("醒来吧", enhancedDoc.Lines[0].Translation);
+        Assert.Null(enhancedDoc.Lines[1].Translation);
+
+        // 2. Positive [offset:500] clamping distinct [00:00.10] and [00:00.40] lines to 0ms must NOT merge them,
+        //    whereas an actual duplicate-timestamp [00:00.20] bilingual pair clamped to 0ms DOES merge!
+        const string clampedDistinct = """
+            [offset:500]
+            [00:00.10]Distinct line one
+            [00:00.40]Distinct line two
+            """;
+        LyricDocument? distinctDoc = LrcParser.Parse(clampedDistinct, src);
+        Assert.NotNull(distinctDoc);
+        Assert.Equal(2, distinctDoc!.Lines.Count);
+        Assert.Equal("Distinct line one", distinctDoc.Lines[0].Text);
+        Assert.Null(distinctDoc.Lines[0].Translation);
+        Assert.Equal("Distinct line two", distinctDoc.Lines[1].Text);
+
+        const string clampedBilingualPair = """
+            [offset:500]
+            [00:00.20]Clamped zero original
+            [00:00.20]正偏移归零后的双语译文
+            """;
+        LyricDocument? clampedPairDoc = LrcParser.Parse(clampedBilingualPair, src);
+        Assert.NotNull(clampedPairDoc);
+        Assert.Single(clampedPairDoc!.Lines);
+        Assert.Equal(0, clampedPairDoc.Lines[0].StartMs);
+        Assert.Equal("Clamped zero original", clampedPairDoc.Lines[0].Text);
+        Assert.Equal("正偏移归零后的双语译文", clampedPairDoc.Lines[0].Translation);
+    }
 }

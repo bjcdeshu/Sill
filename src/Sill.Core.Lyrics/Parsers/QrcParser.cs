@@ -119,30 +119,196 @@ public static class QrcParser
 
     /// <summary>
     /// Extracts <c>LyricContent="..."</c> from QQ's <c>&lt;QrcInfos&gt;...&lt;Lyric_1 LyricType="1" LyricContent="..."/&gt;</c>
-    /// without failing when unescaped <c>&amp;</c> or <c>"</c> appear inside lyric lines.
+    /// by skipping quoted attribute interiors when locating the closing tag, without failing when <c>/&gt;</c>,
+    /// unescaped <c>&amp;</c>, or unescaped <c>"</c> appear inside lyric lines.
     /// </summary>
     internal static bool TryExtractQrcLyricContent(string xmlOrText, out string? lyricContent)
     {
         lyricContent = null;
-        const string attrMarker = "LyricContent=\"";
-        int markerIdx = xmlOrText.IndexOf(attrMarker, StringComparison.OrdinalIgnoreCase);
-        if (markerIdx < 0)
+        if (!TryFindAttributeValueStart(xmlOrText, "LyricContent", out int valueStart, out char openQuote))
         {
             return false;
         }
 
-        int valueStart = markerIdx + attrMarker.Length;
-        // Find closing self-tag "/>" of <Lyric_1 ... /> after valueStart.
-        int tagClose = xmlOrText.IndexOf("/>", valueStart, StringComparison.Ordinal);
-        int searchLimit = tagClose > valueStart ? tagClose : xmlOrText.Length;
-        int closingQuote = xmlOrText.LastIndexOf('"', searchLimit - 1, searchLimit - valueStart);
-        if (closingQuote < valueStart)
+        int lyricClosingQuote = -1;
+        char activeQuote = openQuote;
+
+        for (int i = valueStart; i < xmlOrText.Length; i++)
+        {
+            char ch = xmlOrText[i];
+            if (activeQuote != '\0')
+            {
+                if (ch == activeQuote)
+                {
+                    if (lyricClosingQuote < 0)
+                    {
+                        if (IsLikelyAttributeClosingQuote(xmlOrText, i))
+                        {
+                            lyricClosingQuote = i;
+                            activeQuote = '\0';
+                        }
+                    }
+                    else
+                    {
+                        activeQuote = '\0';
+                    }
+                }
+
+                continue;
+            }
+
+            if (ch is '"' or '\'')
+            {
+                activeQuote = ch;
+                continue;
+            }
+
+            if (ch == '/' && i + 1 < xmlOrText.Length && xmlOrText[i + 1] == '>')
+            {
+                if (lyricClosingQuote >= valueStart)
+                {
+                    lyricContent = LyricAligner.UnescapeEntities(xmlOrText[valueStart..lyricClosingQuote]);
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (ch == '>')
+            {
+                if (lyricClosingQuote >= valueStart)
+                {
+                    lyricContent = LyricAligner.UnescapeEntities(xmlOrText[valueStart..lyricClosingQuote]);
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryFindAttributeValueStart(
+        string text,
+        string attrName,
+        out int valueStart,
+        out char quoteChar)
+    {
+        valueStart = -1;
+        quoteChar = '\0';
+        int searchPos = 0;
+
+        while (searchPos < text.Length)
+        {
+            int idx = text.IndexOf(attrName, searchPos, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            bool validBoundaryBefore = idx == 0 || char.IsWhiteSpace(text[idx - 1]);
+            int cursor = idx + attrName.Length;
+            if (validBoundaryBefore)
+            {
+                while (cursor < text.Length && char.IsWhiteSpace(text[cursor]))
+                {
+                    cursor++;
+                }
+
+                if (cursor < text.Length && text[cursor] == '=')
+                {
+                    cursor++;
+                    while (cursor < text.Length && char.IsWhiteSpace(text[cursor]))
+                    {
+                        cursor++;
+                    }
+
+                    if (cursor < text.Length && text[cursor] is '"' or '\'')
+                    {
+                        quoteChar = text[cursor];
+                        valueStart = cursor + 1;
+                        return true;
+                    }
+                }
+            }
+
+            searchPos = idx + attrName.Length;
+        }
+
+        return false;
+    }
+
+    private static bool IsLikelyAttributeClosingQuote(string text, int quoteIdx)
+    {
+        int k = quoteIdx + 1;
+        while (k < text.Length && char.IsWhiteSpace(text[k]))
+        {
+            k++;
+        }
+
+        if (k >= text.Length)
         {
             return false;
         }
 
-        lyricContent = LyricAligner.UnescapeEntities(xmlOrText[valueStart..closingQuote]);
-        return true;
+        if (text[k] == '/' && k + 1 < text.Length && text[k + 1] == '>')
+        {
+            int afterClose = k + 2;
+            while (afterClose < text.Length && char.IsWhiteSpace(text[afterClose]))
+            {
+                afterClose++;
+            }
+
+            return afterClose >= text.Length || text[afterClose] == '<';
+        }
+
+        if (text[k] == '>')
+        {
+            return text.IndexOf("</Lyric", k + 1, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        return k > quoteIdx + 1 && IsXmlAttributeStart(text, k);
+    }
+
+    private static bool IsXmlAttributeStart(string text, int startIdx)
+    {
+        char first = text[startIdx];
+        if (!char.IsLetter(first) && first is not '_' and not ':')
+        {
+            return false;
+        }
+
+        int i = startIdx + 1;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            if (char.IsLetterOrDigit(c) || c is '_' or '-' or '.' or ':')
+            {
+                i++;
+                continue;
+            }
+
+            break;
+        }
+
+        while (i < text.Length && char.IsWhiteSpace(text[i]))
+        {
+            i++;
+        }
+
+        if (i >= text.Length || text[i] != '=')
+        {
+            return false;
+        }
+
+        i++;
+        while (i < text.Length && char.IsWhiteSpace(text[i]))
+        {
+            i++;
+        }
+
+        return i < text.Length && text[i] is '"' or '\'';
     }
 
     internal static string? ExtractCdataByTagPrefix(string xml, string tagName)

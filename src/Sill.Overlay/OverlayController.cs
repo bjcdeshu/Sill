@@ -26,6 +26,17 @@ public sealed class OverlayController : IOverlayController
         _offscreenHeadlessMode = offscreenHeadlessMode;
     }
 
+    internal DualHwndOverlayHost? HostForTesting
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _host;
+            }
+        }
+    }
+
     public IntPtr VisualHwnd
     {
         get

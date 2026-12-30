@@ -140,10 +140,17 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private bool _inputWindowShown;
     private volatile bool _logicalInputCaptureActive;
     private RectPx _currentInputBounds = new(0, 0, 0, 0);
+    private float _currentInputTopRadiusPx;
+    private float _currentInputBottomRadiusPx;
     private InputMaskSignature _stampedInputSignature;
     private bool _trackingInputMouseLeave;
+    private bool _buttonCaptureActive;
     private TransportButtonKind _hoveredButton;
     private TransportButtonKind _pressedButton;
+    private int _lastInputMouseScreenX;
+    private int _lastInputMouseScreenY;
+    private bool _hasLastInputMouseScreen;
+    private CursorObservation? _headlessCursorOverride;
 
     // Unified Ctrl-summoned Floating Pill 240Hz drag state (MA_NOACTIVATE — never steals foreground focus!)
     private bool _dragCandidateDown;
@@ -364,6 +371,43 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         });
     }
 
+    internal TransportButtonKind PressedButtonForTesting => _pressedButton;
+    internal TransportButtonKind HoveredButtonForTesting => _hoveredButton;
+    internal OverlayInteractionState HoverStateForTesting => _hoverMachine.State;
+    internal RectPx CurrentInputBoundsForTesting => _currentInputBounds;
+    internal RectPx PresentedIslandScreenBoundsForTesting => _lastPresentedIslandScreenBounds;
+    internal IslandLayoutMetrics? CurrentExpandedLayoutForTesting => _cachedExpandedLayout;
+
+    internal IntPtr GetThreadCaptureHwndOnSta()
+    {
+        IntPtr captured = IntPtr.Zero;
+        InvokeOnStaSynchronously(() => captured = GetCapture());
+        return captured;
+    }
+
+    internal void StepHeadlessCursorOnSta(CursorObservation? cursorOverride, bool snapSettled = false)
+    {
+        InvokeOnStaSynchronously(() =>
+        {
+            _headlessCursorOverride = cursorOverride;
+            _forceImmediateCursorPoll = true;
+            _ = StepAndPresentFrame();
+            if (snapSettled)
+            {
+                for (int i = 0; i < 24 && _renderer.IsMotionSettling; i++)
+                {
+                    Thread.Sleep(5);
+                    if (_headlessCursorOverride is { } cur)
+                    {
+                        _headlessCursorOverride = cur with { NowMs = cur.NowMs + 16.0 };
+                    }
+                    _forceImmediateCursorPoll = true;
+                    _ = StepAndPresentFrame();
+                }
+            }
+        });
+    }
+
     private void SignalStaWake()
     {
         IntPtr hwnd = _hwndVisual;
@@ -507,6 +551,12 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 {
                     running = false;
                     break;
+                }
+
+                if (_offscreenHeadlessMode && msg.hwnd == _hwndInput && msg.message == WM_MOUSEMOVE)
+                {
+                    // Ignore OS-synthesized physical cursor WM_MOUSEMOVE queued during SetCapture/ReleaseCapture in headless tests
+                    continue;
                 }
 
                 TranslateMessage(ref msg);
@@ -704,7 +754,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             && !scene.InteractiveLocked
             && !_wasMiniPlayerExpanded
             && !_dragCandidateDown
-            && !_isDraggingFloatingPill)
+            && !_isDraggingFloatingPill
+            && _pressedButton == TransportButtonKind.None)
         {
             double pausedMs = Math.Max(0.0, (nowQpc - scene.Media.Clock.AtQpc) * 1000.0 / Stopwatch.Frequency);
             BehaviorSettings beh = scene.Settings.Behavior;
@@ -740,12 +791,18 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             }
         }
 
-        bool deferPauseSuppression = _wasMiniPlayerExpanded || _dragCandidateDown || _isDraggingFloatingPill;
+        bool deferPauseSuppression = _wasMiniPlayerExpanded
+            || _dragCandidateDown
+            || _isDraggingFloatingPill
+            || _pressedButton != TransportButtonKind.None;
         bool suppressed = IsSceneSuppressed(scene, deferPauseSuppression) || autoHidePaused;
         if (suppressed)
         {
             CancelActiveDragIfAny();
-            var supObs = SampleCursorAndModifiers(nowMs, scene.Settings.Behavior.MiniPlayerModifier);
+            CancelActiveButtonPressIfAny(releaseHwndCapture: true);
+            var supObs = _offscreenHeadlessMode && _headlessCursorOverride is { } supOverride
+                ? supOverride
+                : SampleCursorAndModifiers(nowMs, scene.Settings.Behavior.MiniPlayerModifier);
             _lastCursorObs = supObs;
             _lastDecision = _hoverMachine.Step(
                 in supObs,
@@ -863,7 +920,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         if (_forceImmediateCursorPoll || pointerCaptureActive || !_hasLastDecision || nowQpc >= _nextCursorPollQpc)
         {
             _forceImmediateCursorPoll = false;
-            _lastCursorObs = SampleCursorAndModifiers(nowMs, scene.Settings.Behavior.MiniPlayerModifier);
+            _lastCursorObs = _offscreenHeadlessMode && _headlessCursorOverride is { } headObs
+                ? headObs
+                : SampleCursorAndModifiers(nowMs, scene.Settings.Behavior.MiniPlayerModifier);
 
             RectPx livePillRect = passiveLayout.IslandScreenPx;
             RectPx? pendingWiderRect = null;
@@ -972,6 +1031,11 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             monitor.ScaleFactor,
             app.DockMode);
 
+        TransportButtonKind visualPressedButton =
+            _pressedButton != TransportButtonKind.None && _hoveredButton == _pressedButton
+                ? _pressedButton
+                : TransportButtonKind.None;
+
         _renderer.RenderFrame(
             scene,
             activeLayout,
@@ -980,7 +1044,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             in vanish,
             _latestSpectrum,
             _hoveredButton,
-            _pressedButton,
+            visualPressedButton,
             nowMs,
             isVisible: true,
             snapImmediately: freezeDragDimensions);
@@ -1008,6 +1072,21 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             || (decision.ShouldShowInputWindow && boxSettledForInput);
         _logicalInputCaptureActive = logicalShouldCaptureInput;
         Volatile.Write(ref _lastRenderedSceneRevision, scene.Revision);
+
+        if (_offscreenHeadlessMode)
+        {
+            if (logicalShouldCaptureInput)
+            {
+                _currentInputBounds = renderedScreenRect;
+                _currentInputTopRadiusPx = renderedTopR;
+                _currentInputBottomRadiusPx = renderedBottomR;
+            }
+            else if (!_dragCandidateDown && _pressedButton == TransportButtonKind.None)
+            {
+                _hoveredButton = TransportButtonKind.None;
+                _pressedButton = TransportButtonKind.None;
+            }
+        }
 
         UpdateInputProxyWindow(
             logicalShouldCaptureInput && !_offscreenHeadlessMode,
@@ -1219,7 +1298,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             {
                 _trackSequenceCounter++;
                 _lastLyricDocRef = null;
-                if (!_dragCandidateDown && !_isDraggingFloatingPill)
+                if (!_dragCandidateDown && !_isDraggingFloatingPill && _pressedButton == TransportButtonKind.None)
                 {
                     _wasMiniPlayerExpanded = false;
                     _latchedExpandedDesiredWidthPx = 0.0;
@@ -1284,7 +1363,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     {
         if (_hwndInput == IntPtr.Zero) return;
 
-        if (!shouldShow && !_dragCandidateDown)
+        if (!shouldShow && !_dragCandidateDown && _pressedButton == TransportButtonKind.None)
         {
             if (_inputWindowShown)
             {
@@ -1320,6 +1399,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         if (!_inputWindowShown || desiredSig != _stampedInputSignature)
         {
             _currentInputBounds = targetScreenRect;
+            _currentInputTopRadiusPx = topRadiusPx;
+            _currentInputBottomRadiusPx = bottomRadiusPx;
             _stampedInputSignature = desiredSig;
             StampMinimalAlphaHitSurface(
                 _hwndInput,
@@ -1336,6 +1417,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         {
             // Fast 0-GDI-allocation move when dragging unlocked floating pill across screen!
             _currentInputBounds = targetScreenRect;
+            _currentInputTopRadiusPx = topRadiusPx;
+            _currentInputBottomRadiusPx = bottomRadiusPx;
             SetWindowPos(
                 _hwndInput,
                 HWND_TOPMOST,
@@ -1613,9 +1696,22 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
         }
     }
 
+    private void CancelActiveButtonPressIfAny(bool releaseHwndCapture)
+    {
+        bool hadCapture = _buttonCaptureActive;
+        _pressedButton = TransportButtonKind.None;
+        _buttonCaptureActive = false;
+
+        if (releaseHwndCapture && hadCapture && _hwndInput != IntPtr.Zero && GetCapture() == _hwndInput)
+        {
+            ReleaseCapture();
+        }
+    }
+
     private void HideBothWindows()
     {
         CancelActiveDragIfAny();
+        CancelActiveButtonPressIfAny(releaseHwndCapture: true);
         _logicalInputCaptureActive = false;
         if (_inputWindowShown && _hwndInput != IntPtr.Zero)
         {
@@ -1781,6 +1877,10 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 {
                     SetCursor(_hCursorHand);
                 }
+                else if (_pressedButton != TransportButtonKind.None)
+                {
+                    SetCursor(_hCursorArrow);
+                }
                 else if (IsFloatingDockActive())
                 {
                     SetCursor(_hCursorSizeAll);
@@ -1797,17 +1897,11 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
             case WM_MOUSEMOVE:
             {
-                if (!_trackingInputMouseLeave)
+                RecordInputClientPoint(lParam, out _, out _, out _, out _);
+
+                if (!_dragCandidateDown && _pressedButton == TransportButtonKind.None)
                 {
-                    var tme = new TRACKMOUSEEVENT
-                    {
-                        cbSize = (uint)sizeof(TRACKMOUSEEVENT),
-                        dwFlags = TME_LEAVE,
-                        hwndTrack = hwnd,
-                        dwHoverTime = 0
-                    };
-                    TrackMouseEvent(ref tme);
-                    _trackingInputMouseLeave = true;
+                    EnsureInputMouseLeaveTracking(hwnd);
                 }
 
                 if (_dragCandidateDown)
@@ -1823,11 +1917,23 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     return IntPtr.Zero;
                 }
 
-                TransportButtonKind hit = HitTestInputPoint(lParam);
-                if (hit != _hoveredButton)
+                TransportButtonKind rawHit = HitTestInputPoint(lParam);
+                if (_pressedButton != TransportButtonKind.None)
                 {
-                    _hoveredButton = hit;
-                    SetCursor(hit != TransportButtonKind.None
+                    TransportButtonKind capturedHover = rawHit == _pressedButton ? rawHit : TransportButtonKind.None;
+                    if (capturedHover != _hoveredButton)
+                    {
+                        _hoveredButton = capturedHover;
+                        SetCursor(capturedHover != TransportButtonKind.None ? _hCursorHand : _hCursorArrow);
+                        SignalStaWake();
+                    }
+                    return IntPtr.Zero;
+                }
+
+                if (rawHit != _hoveredButton)
+                {
+                    _hoveredButton = rawHit;
+                    SetCursor(rawHit != TransportButtonKind.None
                         ? _hCursorHand
                         : (IsFloatingDockActive() ? _hCursorSizeAll : _hCursorArrow));
                     SignalStaWake();
@@ -1840,6 +1946,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             {
                 if (!_dragCandidateDown && !_isDraggingFloatingPill)
                 {
+                    CancelActiveButtonPressIfAny(releaseHwndCapture: true);
                     if (_inputWindowShown && _hwndInput != IntPtr.Zero)
                     {
                         ShowWindow(_hwndInput, SW_HIDE);
@@ -1883,31 +1990,25 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             case WM_MOUSELEAVE:
             {
                 _trackingInputMouseLeave = false;
-                if (_dragCandidateDown)
+                if (_dragCandidateDown || _pressedButton != TransportButtonKind.None)
                 {
                     return IntPtr.Zero;
                 }
 
+                (int curX, int curY) = ResolveCurrentInputPointerScreenPos();
+                int relX = curX - _currentInputBounds.Left;
+                int relY = curY - _currentInputBounds.Top;
+                if (IsClientPointInsideInputSurface(relX, relY))
+                {
+                    EnsureInputMouseLeaveTracking(hwnd);
+                    return IntPtr.Zero;
+                }
+
                 _hoveredButton = TransportButtonKind.None;
-                _pressedButton = TransportButtonKind.None;
 
                 if (_activeScene is { InteractiveLocked: false, MiniPlayerExpanded: false } unlockedScene)
                 {
-                    if (_inputWindowShown && _hwndInput != IntPtr.Zero)
-                    {
-                        ShowWindow(_hwndInput, SW_HIDE);
-                        _inputWindowShown = false;
-                    }
-
-                    double nowMs = GetNowMsQpc(Stopwatch.GetTimestamp());
-                    GetCursorPos(out POINT pt);
-                    bool shouldEvade = unlockedScene.Settings.Behavior.HoverHide
-                        && _hasLastDecision
-                        && _lastDecision.KeepOutBoxScreenPx.Contains(pt.X, pt.Y);
-                    _hoverMachine.NotifyPointerLeftInputWindow(nowMs, shouldEvade);
-                    _wasMiniPlayerExpanded = false;
-                    _latchedExpandedDesiredWidthPx = 0.0;
-                    _latchedExpandedScaleFactor = 1.0;
+                    CollapseUnlockedExpandedOnPointerExit(unlockedScene, curX, curY);
                 }
 
                 _forceImmediateCursorPoll = true;
@@ -1917,12 +2018,19 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
             case WM_LBUTTONDOWN:
             {
+                RecordInputClientPoint(lParam, out _, out _, out _, out _);
                 TransportButtonKind hit = HitTestInputPoint(lParam);
                 if (hit != TransportButtonKind.None)
                 {
                     _hoveredButton = hit;
                     _pressedButton = hit;
                     _hoverMachine.NotifyExpandedInteraction();
+                    IntPtr captureTarget = _hwndInput != IntPtr.Zero ? _hwndInput : hwnd;
+                    if (captureTarget != IntPtr.Zero)
+                    {
+                        SetCapture(captureTarget);
+                        _buttonCaptureActive = true;
+                    }
                     SignalStaWake();
                     return IntPtr.Zero;
                 }
@@ -1950,13 +2058,15 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     return IntPtr.Zero;
                 }
 
+                RecordInputClientPoint(lParam, out int clientX, out int clientY, out int screenX, out int screenY);
                 TransportButtonKind hit = HitTestInputPoint(lParam);
                 TransportButtonKind wasPressed = _pressedButton;
-                _pressedButton = TransportButtonKind.None;
-                _hoveredButton = hit;
-                SignalStaWake();
+                CancelActiveButtonPressIfAny(releaseHwndCapture: true);
 
-                if (hit != TransportButtonKind.None && hit == wasPressed)
+                bool insideInputSurface = hit != TransportButtonKind.None || IsClientPointInsideInputSurface(clientX, clientY);
+                _hoveredButton = insideInputSurface ? hit : TransportButtonKind.None;
+
+                if (wasPressed != TransportButtonKind.None && hit == wasPressed)
                 {
                     AppCommandKind cmdKind = hit switch
                     {
@@ -1967,6 +2077,10 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     };
                     _onCommand(new AppCommand(cmdKind));
                 }
+
+                SyncInputWindowAfterButtonCaptureEnd(hwnd, screenX, screenY, insideInputSurface);
+                _forceImmediateCursorPoll = true;
+                SignalStaWake();
                 return IntPtr.Zero;
             }
 
@@ -1983,10 +2097,118 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                     _forceImmediateCursorPoll = true;
                     SignalStaWake();
                 }
+
+                if (_pressedButton != TransportButtonKind.None || _buttonCaptureActive)
+                {
+                    CancelActiveButtonPressIfAny(releaseHwndCapture: true);
+                    (int curX, int curY) = ResolveCurrentInputPointerScreenPos();
+                    int relX = curX - _currentInputBounds.Left;
+                    int relY = curY - _currentInputBounds.Top;
+                    bool insideInputSurface = IsClientPointInsideInputSurface(relX, relY);
+                    if (!insideInputSurface)
+                    {
+                        _hoveredButton = TransportButtonKind.None;
+                    }
+                    SyncInputWindowAfterButtonCaptureEnd(hwnd, curX, curY, insideInputSurface);
+                    _forceImmediateCursorPoll = true;
+                    SignalStaWake();
+                }
                 return IntPtr.Zero;
             }
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private void EnsureInputMouseLeaveTracking(IntPtr hwnd)
+    {
+        if (_trackingInputMouseLeave || !_inputWindowShown || hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var tme = new TRACKMOUSEEVENT
+        {
+            cbSize = (uint)sizeof(TRACKMOUSEEVENT),
+            dwFlags = TME_LEAVE,
+            hwndTrack = hwnd,
+            dwHoverTime = 0
+        };
+        TrackMouseEvent(ref tme);
+        _trackingInputMouseLeave = true;
+    }
+
+    private void RecordInputClientPoint(IntPtr lParam, out int clientX, out int clientY, out int screenX, out int screenY)
+    {
+        clientX = (short)(lParam.ToInt64() & 0xFFFF);
+        clientY = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+        screenX = _currentInputBounds.Left + clientX;
+        screenY = _currentInputBounds.Top + clientY;
+        _lastInputMouseScreenX = screenX;
+        _lastInputMouseScreenY = screenY;
+        _hasLastInputMouseScreen = true;
+    }
+
+    private (int ScreenX, int ScreenY) ResolveCurrentInputPointerScreenPos()
+    {
+        if (_offscreenHeadlessMode && _hasLastInputMouseScreen)
+        {
+            return (_lastInputMouseScreenX, _lastInputMouseScreenY);
+        }
+
+        GetCursorPos(out POINT pt);
+        return (pt.X, pt.Y);
+    }
+
+    private bool IsClientPointInsideInputSurface(int clientX, int clientY)
+    {
+        int w = _currentInputBounds.Width;
+        int h = _currentInputBounds.Height;
+        if (w <= 0 || h <= 0 || clientX < 0 || clientY < 0 || clientX >= w || clientY >= h)
+        {
+            return false;
+        }
+
+        return IsPointInsideRoundedBox(
+            clientX + 0.5f,
+            clientY + 0.5f,
+            w,
+            h,
+            _currentInputTopRadiusPx,
+            _currentInputBottomRadiusPx);
+    }
+
+    private void SyncInputWindowAfterButtonCaptureEnd(IntPtr hwnd, int screenX, int screenY, bool insideInputSurface)
+    {
+        if (insideInputSurface)
+        {
+            EnsureInputMouseLeaveTracking(hwnd);
+            return;
+        }
+
+        _trackingInputMouseLeave = false;
+        if (_activeScene is { InteractiveLocked: false, MiniPlayerExpanded: false } unlockedScene)
+        {
+            CollapseUnlockedExpandedOnPointerExit(unlockedScene, screenX, screenY);
+        }
+    }
+
+    private void CollapseUnlockedExpandedOnPointerExit(OverlayScene unlockedScene, int screenX, int screenY)
+    {
+        if (_inputWindowShown && _hwndInput != IntPtr.Zero)
+        {
+            ShowWindow(_hwndInput, SW_HIDE);
+            _inputWindowShown = false;
+        }
+        _logicalInputCaptureActive = false;
+
+        double nowMs = GetNowMsQpc(Stopwatch.GetTimestamp());
+        bool shouldEvade = unlockedScene.Settings.Behavior.HoverHide
+            && _hasLastDecision
+            && _lastDecision.KeepOutBoxScreenPx.Contains(screenX, screenY);
+        _hoverMachine.NotifyPointerLeftInputWindow(nowMs, shouldEvade);
+        _wasMiniPlayerExpanded = false;
+        _latchedExpandedDesiredWidthPx = 0.0;
+        _latchedExpandedScaleFactor = 1.0;
     }
 
     private TransportButtonKind HitTestInputPoint(IntPtr lParam)
@@ -2094,6 +2316,7 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
     private void CleanupOnStaThread()
     {
         CancelActiveDragIfAny();
+        CancelActiveButtonPressIfAny(releaseHwndCapture: true);
         _renderer.Dispose();
 
         if (_hwndInput != IntPtr.Zero)
@@ -2303,6 +2526,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
     [DllImport("user32.dll")]
     private static extern IntPtr SetCapture(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetCapture();
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

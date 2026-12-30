@@ -109,11 +109,11 @@ public static class LrcParser
             return null;
         }
 
-        var adjustedEntries = new List<(long? StartMs, string Body, int OriginalOrder)>(rawEntries.Count);
+        var adjustedEntries = new List<(long? StartMs, long? RawStartMs, string Body, int OriginalOrder)>(rawEntries.Count);
         foreach ((long? rawTs, string body, int ord) in rawEntries)
         {
             long? adjTs = rawTs.HasValue ? LyricAligner.ApplyOffset(rawTs.Value, offsetMs) : null;
-            adjustedEntries.Add((adjTs, body, ord));
+            adjustedEntries.Add((adjTs, rawTs, body, ord));
         }
 
         bool anyTimed = adjustedEntries.Exists(e => e.StartMs.HasValue);
@@ -128,10 +128,12 @@ public static class LrcParser
 
         var lines = new List<LyricLine>(adjustedEntries.Count);
         bool hasSeparateTrans = !string.IsNullOrWhiteSpace(translationLrc);
+        long? lastTimestampMs = null;
+        long? lastRawTimestampMs = null;
 
         for (int i = 0; i < adjustedEntries.Count; i++)
         {
-            (long? startMs, string body, _) = adjustedEntries[i];
+            (long? startMs, long? rawStartMs, string body, _) = adjustedEntries[i];
             long? nextStartMs = (i + 1 < adjustedEntries.Count) ? adjustedEntries[i + 1].StartMs : null;
 
             LyricLine parsed = ParseLineBody(body, startMs, nextStartMs, offsetMs);
@@ -143,8 +145,9 @@ public static class LrcParser
 
             if (!hasSeparateTrans &&
                 lines.Count > 0 &&
-                startMs is > 0 &&
-                lines[^1].StartMs == startMs &&
+                startMs.HasValue &&
+                lastTimestampMs == startMs &&
+                lastRawTimestampMs == rawStartMs &&
                 lines[^1].Translation is null &&
                 parsed.Syllables.Count == 0 &&
                 !string.Equals(lines[^1].Text, parsed.Text, StringComparison.Ordinal))
@@ -158,6 +161,8 @@ public static class LrcParser
             }
 
             lines.Add(parsed);
+            lastTimestampMs = startMs;
+            lastRawTimestampMs = rawStartMs;
         }
 
         if (lines.Count == 0)

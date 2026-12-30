@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using Sill.Contracts;
 using Sill.Overlay.Geometry;
+using Sill.Overlay.Interaction;
+using Sill.Overlay.Platform;
 using Sill.Overlay.Rendering;
 using Vortice.Direct2D1;
 using Vortice.WIC;
@@ -628,6 +630,218 @@ public sealed class HeadlessCompositionSmokeTests
         var appNeutral = new AppearanceSettings(SpectrumAccent: AccentMode.NeutralGlass);
         Assert.Equal(CoverArtPaletteExtractor.DefaultNeutralSpectrumArgb, CoverArtPaletteExtractor.ResolveSpectrumColorArgb(appNeutral, null, isLight: false));
         Assert.Equal(CoverArtPaletteExtractor.DefaultLightNeutralSpectrumArgb, CoverArtPaletteExtractor.ResolveSpectrumColorArgb(appNeutral, null, isLight: true));
+    }
+
+    [Fact]
+    public void TransportButtons_CaptureMouseAcross1PxEdgeSlip_IgnoreMouseLeaveWhilePressed_CancelOffTarget_AndSyncCollapseOnReleaseOrCaptureChanged()
+    {
+        const uint WM_MOUSEMOVE = 0x0200;
+        const uint WM_LBUTTONDOWN = 0x0201;
+        const uint WM_LBUTTONUP = 0x0202;
+        const uint WM_CAPTURECHANGED = 0x0215;
+        const uint WM_MOUSELEAVE = 0x02A3;
+
+        var module = new OverlayModule();
+        using var controller = (OverlayController)module.CreateHeadlessOverlayController();
+        var emittedCommands = new ConcurrentQueue<AppCommand>();
+        controller.CommandRequested += cmd => emittedCommands.Enqueue(cmd);
+        controller.Start();
+
+        DualHwndOverlayHost host = Assert.IsType<DualHwndOverlayHost>(controller.HostForTesting);
+        IntPtr inputHwnd = controller.InputHwnd;
+        Assert.NotEqual(IntPtr.Zero, inputHwnd);
+
+        // Align monitor bounds with the relocated headless canvas bottom (-32000 + 230 at 120 DPI) so unlocked Ctrl-summon & KeepOut math run in-place
+        var headlessMonitor = new MonitorDescriptor(
+            "HEADLESS_MON",
+            "Headless Monitor",
+            new RectPx(-32000, -32000, -32000 + 1040, -32000 + 230),
+            new RectPx(-32000, -32000, -32000 + 1040, -32000 + 230),
+            120,
+            true);
+        var env = new EnvironmentSnapshot(1, new[] { headlessMonitor }, headlessMonitor, null, false, true, false, true);
+
+        long nowQpc = Stopwatch.GetTimestamp();
+        var media = new MediaSnapshot(
+            Generation: 1,
+            SelectedSessionId: "cloudmusic.exe",
+            AppId: "cloudmusic.exe",
+            Track: new TrackMetadata(new TrackKey("netease:186016"), "晴天", new[] { "周杰伦" }, "叶惠美", 269_000),
+            Cover: null,
+            Clock: new ClockAnchor(1, nowQpc, 12_000, 1.0, 0.0, 0.0, PlayState.Playing, ClockQuality.StopwatchAnchored),
+            Controls: TransportCapabilities.Play | TransportCapabilities.Pause | TransportCapabilities.Next | TransportCapabilities.Previous,
+            Sessions: Array.Empty<SessionSummary>());
+
+        var lyrics = new LyricDocument(
+            new SourceRef(LyricProvider.NetEase, "186016"),
+            SyncLevel.LineSynced,
+            269_000,
+            new[] { new LyricLine("故事的小黄花 从出生那年就飘着", 10_000, 20_000, Array.Empty<LyricSyllable>()) });
+
+        var settings = AppSettings.CreateDefault();
+        var unlockedScene = new OverlayScene(
+            Revision: 1,
+            Media: media,
+            Environment: env,
+            Lyrics: lyrics,
+            Settings: settings,
+            TrackOffsetMs: 0,
+            Suppression: SuppressionFlags.None,
+            InteractiveLocked: false,
+            MiniPlayerExpanded: false,
+            CompactMode: false,
+            DimmedPaused: false,
+            ToastUntilQpc: null);
+
+        controller.ApplyScene(unlockedScene);
+        WaitUntil(() => controller.LastRenderedSceneRevision >= 1, timeoutMs: 1500);
+
+        double simMs = 1000.0;
+        void SummonAndLatchUnlockedExpanded()
+        {
+            // Far idle -> approach with Ctrl held for >= 120ms -> release Ctrl inside expanded island so it stays latched open
+            host.StepHeadlessCursorOnSta(new CursorObservation(simMs, -31950, -31990, false, HotModifiers.None), snapSettled: true);
+            simMs += 50.0;
+            RectPx passivePill = host.PresentedIslandScreenBoundsForTesting;
+            int pillCenterX = (passivePill.Left + passivePill.Right) / 2;
+            int pillCenterY = (passivePill.Top + passivePill.Bottom) / 2;
+
+            host.StepHeadlessCursorOnSta(new CursorObservation(simMs, pillCenterX - 240, pillCenterY - 60, false, HotModifiers.Control));
+            simMs += 150.0;
+            host.StepHeadlessCursorOnSta(new CursorObservation(simMs, pillCenterX, pillCenterY, false, HotModifiers.Control), snapSettled: true);
+            Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+
+            RectPx expandedBounds = host.PresentedIslandScreenBoundsForTesting;
+            int expandedCenterX = (expandedBounds.Left + expandedBounds.Right) / 2;
+            int expandedCenterY = (expandedBounds.Top + expandedBounds.Bottom) / 2;
+            simMs += 40.0;
+            host.StepHeadlessCursorOnSta(new CursorObservation(simMs, expandedCenterX, expandedCenterY, false, HotModifiers.None), snapSettled: true);
+            Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+            Assert.True(controller.IsInputCaptureActive);
+        }
+
+        static IntPtr PackClientLParam(int clientX, int clientY) =>
+            (IntPtr)(((ushort)(short)clientY << 16) | (ushort)(short)clientX);
+
+        (int ClientX, int ClientY) GetButtonCenterClient(TransportButtonKind button)
+        {
+            RectPx inputBounds = host.CurrentInputBoundsForTesting;
+            IslandLayoutMetrics layout = Assert.IsType<IslandLayoutMetrics>(host.CurrentExpandedLayoutForTesting);
+            RectPx btnCanvas = button switch
+            {
+                TransportButtonKind.Previous => layout.TransportBar.PreviousButtonCanvasPx,
+                TransportButtonKind.PlayPause => layout.TransportBar.PlayPauseButtonCanvasPx,
+                TransportButtonKind.Next => layout.TransportBar.NextButtonCanvasPx,
+                _ => throw new ArgumentOutOfRangeException(nameof(button))
+            };
+            int screenX = layout.CanvasScreenPx.Left + (btnCanvas.Left + btnCanvas.Right) / 2;
+            int screenY = layout.CanvasScreenPx.Top + (btnCanvas.Top + btnCanvas.Bottom) / 2;
+            return (screenX - inputBounds.Left, screenY - inputBounds.Top);
+        }
+
+        // Case 1: Press Next -> slip 2px outside top edge (clientY = -2) + receive WM_MOUSELEAVE -> move back onto Next -> release:
+        //         Must capture mouse on down, survive WM_MOUSELEAVE without collapsing, fire Next on release, and pair ReleaseCapture()!
+        SummonAndLatchUnlockedExpanded();
+        (int nextCx, int nextCy) = GetButtonCenterClient(TransportButtonKind.Next);
+
+        host.InvokeOnStaSynchronously(() =>
+        {
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, IntPtr.Zero, PackClientLParam(nextCx, nextCy));
+            SendMessageW(inputHwnd, WM_LBUTTONDOWN, (IntPtr)1, PackClientLParam(nextCx, nextCy));
+        });
+        Assert.Equal(TransportButtonKind.Next, host.PressedButtonForTesting);
+        Assert.Equal(inputHwnd, host.GetThreadCaptureHwndOnSta());
+
+        host.InvokeOnStaSynchronously(() =>
+        {
+            // Finger slips 2px outside the top edge of HWND_Input and triggers WM_MOUSELEAVE while LMB is still held
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, (IntPtr)1, PackClientLParam(nextCx, -2));
+            SendMessageW(inputHwnd, WM_MOUSELEAVE, IntPtr.Zero, IntPtr.Zero);
+        });
+        Assert.Equal(TransportButtonKind.Next, host.PressedButtonForTesting);
+        Assert.Equal(TransportButtonKind.None, host.HoveredButtonForTesting);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+        Assert.True(controller.IsInputCaptureActive);
+        Assert.Equal(inputHwnd, host.GetThreadCaptureHwndOnSta());
+
+        host.InvokeOnStaSynchronously(() =>
+        {
+            // Finger returns onto Next button and releases LMB
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, (IntPtr)1, PackClientLParam(nextCx, nextCy));
+            SendMessageW(inputHwnd, WM_LBUTTONUP, IntPtr.Zero, PackClientLParam(nextCx, nextCy));
+        });
+        Assert.Equal(IntPtr.Zero, host.GetThreadCaptureHwndOnSta());
+        Assert.Equal(TransportButtonKind.None, host.PressedButtonForTesting);
+        Assert.True(emittedCommands.TryDequeue(out AppCommand? clickedNext));
+        Assert.Equal(AppCommandKind.Next, clickedNext!.Kind);
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+        Assert.True(controller.IsInputCaptureActive);
+
+        // Case 2: Press PlayPause -> slide onto Next (different button) inside island -> release:
+        //         Must NOT fire PlayPause or Next, must pair ReleaseCapture(), and must keep island open since cursor is still inside!
+        (int playCx, int playCy) = GetButtonCenterClient(TransportButtonKind.PlayPause);
+        host.InvokeOnStaSynchronously(() =>
+        {
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, IntPtr.Zero, PackClientLParam(playCx, playCy));
+            SendMessageW(inputHwnd, WM_LBUTTONDOWN, (IntPtr)1, PackClientLParam(playCx, playCy));
+            Assert.Equal(inputHwnd, host.GetThreadCaptureHwndOnSta());
+
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, (IntPtr)1, PackClientLParam(nextCx, nextCy));
+            SendMessageW(inputHwnd, WM_LBUTTONUP, IntPtr.Zero, PackClientLParam(nextCx, nextCy));
+        });
+        Assert.Equal(IntPtr.Zero, host.GetThreadCaptureHwndOnSta());
+        Assert.False(emittedCommands.TryDequeue(out _));
+        Assert.Equal(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+        Assert.True(controller.IsInputCaptureActive);
+
+        // Case 3: Press Previous -> slip 12px outside island + WM_MOUSELEAVE -> release outside island:
+        //         Must NOT fire Previous, must pair ReleaseCapture(), AND must immediately sync collapse of unlocked expanded island!
+        (int prevCx, int prevCy) = GetButtonCenterClient(TransportButtonKind.Previous);
+        RectPx curInputBounds = host.CurrentInputBoundsForTesting;
+        host.InvokeOnStaSynchronously(() =>
+        {
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, IntPtr.Zero, PackClientLParam(prevCx, prevCy));
+            SendMessageW(inputHwnd, WM_LBUTTONDOWN, (IntPtr)1, PackClientLParam(prevCx, prevCy));
+            Assert.Equal(inputHwnd, host.GetThreadCaptureHwndOnSta());
+
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, (IntPtr)1, PackClientLParam(prevCx, -12));
+            SendMessageW(inputHwnd, WM_MOUSELEAVE, IntPtr.Zero, IntPtr.Zero);
+            SendMessageW(inputHwnd, WM_LBUTTONUP, IntPtr.Zero, PackClientLParam(prevCx, -12));
+            Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+            Assert.False(controller.IsInputCaptureActive);
+        });
+        simMs += 20.0;
+        host.StepHeadlessCursorOnSta(new CursorObservation(simMs, curInputBounds.Left + prevCx, curInputBounds.Top - 12, false, HotModifiers.None));
+        Assert.Equal(IntPtr.Zero, host.GetThreadCaptureHwndOnSta());
+        Assert.Equal(TransportButtonKind.None, host.PressedButtonForTesting);
+        Assert.False(emittedCommands.TryDequeue(out _));
+        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+        Assert.False(controller.IsInputCaptureActive);
+
+        // Case 4: Re-summon -> press PlayPause -> cursor moves outside -> external WM_CAPTURECHANGED preempts capture:
+        //         Must NOT fire command, must pair ReleaseCapture(), AND must sync collapse state cleanly!
+        simMs += 400.0;
+        SummonAndLatchUnlockedExpanded();
+        (playCx, playCy) = GetButtonCenterClient(TransportButtonKind.PlayPause);
+        curInputBounds = host.CurrentInputBoundsForTesting;
+        host.InvokeOnStaSynchronously(() =>
+        {
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, IntPtr.Zero, PackClientLParam(playCx, playCy));
+            SendMessageW(inputHwnd, WM_LBUTTONDOWN, (IntPtr)1, PackClientLParam(playCx, playCy));
+            Assert.Equal(inputHwnd, host.GetThreadCaptureHwndOnSta());
+
+            SendMessageW(inputHwnd, WM_MOUSEMOVE, (IntPtr)1, PackClientLParam(-20, -20));
+            SendMessageW(inputHwnd, WM_CAPTURECHANGED, IntPtr.Zero, IntPtr.Zero);
+            Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+            Assert.False(controller.IsInputCaptureActive);
+        });
+        simMs += 20.0;
+        host.StepHeadlessCursorOnSta(new CursorObservation(simMs, curInputBounds.Left - 20, curInputBounds.Top - 20, false, HotModifiers.None));
+        Assert.Equal(IntPtr.Zero, host.GetThreadCaptureHwndOnSta());
+        Assert.Equal(TransportButtonKind.None, host.PressedButtonForTesting);
+        Assert.False(emittedCommands.TryDequeue(out _));
+        Assert.NotEqual(OverlayInteractionState.MiniPlayerExpanded, host.HoverStateForTesting);
+        Assert.False(controller.IsInputCaptureActive);
     }
 
     private static double ComputeLuma(uint argb)
