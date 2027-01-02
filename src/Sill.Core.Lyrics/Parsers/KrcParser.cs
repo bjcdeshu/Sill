@@ -61,22 +61,17 @@ public static class KrcParser
             .Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace('\r', '\n');
 
-        int offsetMs = 0;
+        string[] rawLines = normalized.Split('\n');
+        int offsetMs = LyricAligner.ReadDocumentOffset(rawLines);
         List<string>? translationsByLine = null;
         List<string>? romanizationsByLine = null;
         var lines = new List<LyricLine>();
 
-        foreach (string rawLine in normalized.Split('\n'))
+        foreach (string rawLine in rawLines)
         {
             string line = rawLine.Trim();
             if (line.Length == 0 || line[0] != '[')
             {
-                continue;
-            }
-
-            if (LyricAligner.TryParseOffsetTag(line, out int parsedOffset))
-            {
-                offsetMs = parsedOffset;
                 continue;
             }
 

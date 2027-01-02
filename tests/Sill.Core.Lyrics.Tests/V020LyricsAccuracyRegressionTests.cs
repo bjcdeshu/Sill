@@ -502,9 +502,9 @@ public sealed class V020LyricsAccuracyRegressionTests : IDisposable
     }
 
     [Fact]
-    public async Task Bug5_SqliteLyricsCache_SchemaVersion3_WipesPoisonedV2BindingsOnStartup()
+    public async Task Bug5_SqliteLyricsCache_SchemaVersion4_WipesPoisonedV2BindingsOnStartup()
     {
-        Assert.Equal(3, SqliteLyricsCache.CurrentSchemaVersion);
+        Assert.Equal(4, SqliteLyricsCache.CurrentSchemaVersion);
 
         string dbPath = Path.Combine(_tempDir, "poisoned_v2_cache.db");
         var csb = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false };
@@ -550,7 +550,7 @@ public sealed class V020LyricsAccuracyRegressionTests : IDisposable
             using SqliteCommand verCmd = verifyConn.CreateCommand();
             verCmd.CommandText = "PRAGMA user_version;";
             int ver = Convert.ToInt32(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
-            Assert.Equal(3, ver);
+            Assert.Equal(SqliteLyricsCache.CurrentSchemaVersion, ver);
         }
     }
 

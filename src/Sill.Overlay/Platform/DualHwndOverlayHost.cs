@@ -837,7 +837,9 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
             scene = scene with { CompactMode = true };
         }
 
-        long? clampDur = scene.Media.Track?.DurationMs ?? scene.Lyrics?.InferredDurationMs;
+        long? clampDur = scene.Media.Track?.DurationMs is long trackDur and > 0
+            ? trackDur
+            : scene.Lyrics?.InferredDurationMs;
         double playbackMs = scene.Media.Clock.EvaluateMs(nowQpc, clampDur)
             + scene.Settings.Lyrics.GlobalOffsetMs
             + scene.TrackOffsetMs;
@@ -1130,12 +1132,15 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
 
         if (!decision.IsHoverHidden && isPlaying)
         {
+            double effectiveSpeed = Math.Max(0.25, scene.Media.Clock.Rate + Math.Max(0.0, scene.Media.Clock.SlewRate));
+
             for (int i = 0; i < measured.Syllables.Count; i++)
             {
                 long sylStart = measured.Syllables[i].StartMs;
                 if (sylStart > playbackMs)
                 {
-                    int msToSyl = (int)Math.Clamp(Math.Ceiling(sylStart - playbackMs), 4.0, 2000.0);
+                    double wallDeltaMs = (sylStart - playbackMs) / effectiveSpeed;
+                    int msToSyl = (int)Math.Clamp(Math.Ceiling(wallDeltaMs), 4.0, 2000.0);
                     wakeMs = wakeMs > 0 ? Math.Min(wakeMs, msToSyl) : msToSyl;
                     break;
                 }
@@ -1146,7 +1151,8 @@ internal sealed unsafe class DualHwndOverlayHost : IDisposable
                 int nextIdx = lineSel.LineIndex + 1;
                 if (nextIdx >= 0 && nextIdx < doc.Lines.Count && doc.Lines[nextIdx].StartMs is long nextStartMs)
                 {
-                    int msToNextLine = (int)Math.Clamp(Math.Ceiling(nextStartMs - playbackMs), 4.0, 2000.0);
+                    double wallDeltaMs = (nextStartMs - playbackMs) / effectiveSpeed;
+                    int msToNextLine = (int)Math.Clamp(Math.Ceiling(wallDeltaMs), 4.0, 2000.0);
                     wakeMs = wakeMs > 0 ? Math.Min(wakeMs, msToNextLine) : msToNextLine;
                 }
             }

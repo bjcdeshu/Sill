@@ -29,7 +29,7 @@ public static class LrcParser
             .Replace('\r', '\n');
 
         int offsetMs = 0;
-        var rawEntries = new List<(long? RawStartMs, string Body, int OriginalOrder)>();
+        var rawEntries = new List<(long? RawStartMs, string Body, int OriginalOrder, long InlineShiftMs)>();
         int order = 0;
 
         foreach (string rawLine in normalized.Split('\n'))
@@ -50,7 +50,7 @@ public static class LrcParser
             {
                 if (creditTimeMs >= 0 && !string.IsNullOrWhiteSpace(creditText))
                 {
-                    rawEntries.Add((creditTimeMs, creditText, order++));
+                    rawEntries.Add((creditTimeMs, creditText, order++, 0));
                 }
 
                 continue;
@@ -95,12 +95,12 @@ public static class LrcParser
                 string body = line[cursor..];
                 foreach (long ts in timestamps)
                 {
-                    rawEntries.Add((ts, body, order++));
+                    rawEntries.Add((ts, body, order++, ts - timestamps[0]));
                 }
             }
             else
             {
-                rawEntries.Add((null, line, order++));
+                rawEntries.Add((null, line, order++, 0));
             }
         }
 
@@ -109,11 +109,11 @@ public static class LrcParser
             return null;
         }
 
-        var adjustedEntries = new List<(long? StartMs, long? RawStartMs, string Body, int OriginalOrder)>(rawEntries.Count);
-        foreach ((long? rawTs, string body, int ord) in rawEntries)
+        var adjustedEntries = new List<(long? StartMs, long? RawStartMs, string Body, int OriginalOrder, long InlineShiftMs)>(rawEntries.Count);
+        foreach ((long? rawTs, string body, int ord, long shift) in rawEntries)
         {
             long? adjTs = rawTs.HasValue ? LyricAligner.ApplyOffset(rawTs.Value, offsetMs) : null;
-            adjustedEntries.Add((adjTs, rawTs, body, ord));
+            adjustedEntries.Add((adjTs, rawTs, body, ord, shift));
         }
 
         bool anyTimed = adjustedEntries.Exists(e => e.StartMs.HasValue);
@@ -133,10 +133,10 @@ public static class LrcParser
 
         for (int i = 0; i < adjustedEntries.Count; i++)
         {
-            (long? startMs, long? rawStartMs, string body, _) = adjustedEntries[i];
+            (long? startMs, long? rawStartMs, string body, _, long inlineShiftMs) = adjustedEntries[i];
             long? nextStartMs = (i + 1 < adjustedEntries.Count) ? adjustedEntries[i + 1].StartMs : null;
 
-            LyricLine parsed = ParseLineBody(body, startMs, nextStartMs, offsetMs);
+            LyricLine parsed = ParseLineBody(body, startMs, nextStartMs, offsetMs, inlineShiftMs);
 
             if (string.IsNullOrWhiteSpace(parsed.Text))
             {
@@ -175,7 +175,7 @@ public static class LrcParser
         return LyricAligner.FinalizeDocument(source, lines, transOverlay, romaOverlay);
     }
 
-    private static LyricLine ParseLineBody(string body, long? lineStartMs, long? nextLineStartMs, int offsetMs)
+    private static LyricLine ParseLineBody(string body, long? lineStartMs, long? nextLineStartMs, int offsetMs, long inlineShiftMs)
     {
         if (!lineStartMs.HasValue || !body.Contains('<'))
         {
@@ -201,7 +201,7 @@ public static class LrcParser
                     LyricAligner.TryParseLrcTimestamp(body.AsSpan(i + 1, close - i - 1), out long rawWordTs))
                 {
                     sawAngleTimestamp = true;
-                    long wordTs = LyricAligner.ApplyOffset(rawWordTs, offsetMs);
+                    long wordTs = LyricAligner.ApplyOffset(rawWordTs + inlineShiftMs, offsetMs);
                     if (currentText.Length > 0 || pieces.Count > 0)
                     {
                         pieces.Add((currentStart, currentText.ToString()));

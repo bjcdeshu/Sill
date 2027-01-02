@@ -6,6 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="$(MicrosoftDataSqliteVersion)" />
     <ProjectReference Include="..\Sill.Contracts\Sill.Contracts.csproj" />
   </ItemGroup>
 </Project>

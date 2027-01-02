@@ -3,7 +3,7 @@
 **Windows 11 240Hz See-Through Liquid Glass Dynamic Lyrics Island**<br/>
 **Windows 11 240Hz 通透液态玻璃灵动词岛（真单层毛玻璃 · 浅/深双色自适应 · 零延迟穿透）**
 
-[![Version: v0.3.0](https://img.shields.io/badge/Release-v0.3.0-00B4D8.svg)](https://github.com/bjcdeshu/Sill/releases)
+[![Version: v0.4.0](https://img.shields.io/badge/Release-v0.4.0-00B4D8.svg)](https://github.com/bjcdeshu/Sill/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows_11_x64-0078D4.svg)](https://github.com/bjcdeshu/Sill/releases)
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4.svg)](global.json)
@@ -14,7 +14,11 @@
 
 ---
 
-## 核心特性 · Key Features (`v0.3.0`)
+## 核心特性 · Key Features (`v0.4.0`)
+
+- **零注入网易云事件时间轴与跨源歌词自动时间对齐（Zero-Injection NetEase `elog` Clock & Auto Cross-Source Lyric Alignment）**
+  - **原版网易云零注入高精度同步**：针对未上报 SMTC Timeline 的原版网易云音乐客户端，全只读增量监听并解码 `%LOCALAPPDATA%\NetEase\CloudMusic\cloudmusic.elog` 原生播放状态机（严格白名单提取播放/Seek/暂停事件，不读取或落盘 URL/Cookie），配合 `webdb.dat` 只读曲目身份回退与 `InfLink-rs` SMTC `NCM-{ID}` 兼容，在**零注入、零第三方插件**的前提下将原版时间轴精度提升至 `~160ms` 级，完整支持拖动 Seek、暂停续播与单曲循环复位；升级混合时间轴仲裁优先级（`Reported / Bridge > EventLog > Probed > Stopwatch`）与非冻结外源时长钳制。
+  - **原生源优先 + 跨源逐字歌词自动对齐（`CrossSourceLyricAligner`）**：根据当前录音原生 ID 优先使用原生 `YRC`；当原生源仅有 `LRC` 时自动以原生 `LRC` 为时间基准，通过有序 1:1 动态规划匹配与中位偏差/MAD/P90/渐进漂移质量门控，自动平移对齐 QQ `QRC` 或酷狗 `KRC` 逐字时间轴，遇到版本剪辑结构不一致时自动回退原生 `LRC`，省去逐首手动调轴；SQLite 本地缓存平滑升级至 `v4` 并自动失效旧版未对齐跨源绑定。
 
 - **真单层通透液态玻璃与局部字形柔光衬底（True See-Through Single-Blur Liquid Glass）**
   - 原生 `Windows.UI.Composition` `HostBackdropBrush` 单层背景毛玻璃 + `CLSID_D2D1ColorMatrix`（`1.32x` Rec.709 色彩通透度增强）+ `Vortice.Direct2D1` / `DirectWrite` 渲染——**零 WinUI 3 XAML 开销、零 Win2D 运行库依赖、播放全程零 `SetWindowPos` 窗口缩放抖动**。
@@ -29,9 +33,9 @@
 - **按需懒加载六页设置工作台与精细多尺寸图标（Settings Studio & Multi-Size Brand Icon）**
   - 独立 STA 线程按需加载 `Sill 设置` 工作台（支持多 STA 反复开关与浅/深主题无闪烁实时切换），顶部内嵌 **实时交互微缩桌面舞台（Live Mini-Stage Preview）**，涵盖 `外观与停靠`、`歌词与律动`、`播放器与过滤`、`快捷键与行为`、`搜词与迁移`、`关于 Sill` 六大页面。
   - 全新像素级对齐 8 帧多尺寸矢量图标（`16px ~ 256px` 内嵌 `Assets\Sill.ico`，完美适配 `100% / 125% / 150% / 200%` 系统托盘与任务栏）。
-- **跨源目录级精准逐字歌词与切歌封面秒级同步**
-  - **多源交叉目录校准匹配引擎**：洁净室解析网易云 `YRC`、QQ 音乐 `QRC`（含 `soso` 双通道防限流回退）、酷狗两步 Hash 精准 `KRC`、`TTML` 与 `LRC`；内置跨源官方专辑时长推断与中日/中英译名桥接，彻底拦截彩铃片段、翻唱恶搞与未请求 `Live` 版本。
-  - **原生适配网易云音乐 `v3.1.43+`**：无需第三方插件，内置 SMTC 延迟封面防残留探测、WASAPI 5 柱封面取色频谱与三级混合时间轴引擎（SMTC PLL + `<=15ms` 浅层只读 UIA 探测 + 单调时钟），支持一键只读同步 `Lyricify Fusion` 配置与缓存。
+- **多源目录级逐字歌词解析与切歌封面秒级同步**
+  - **洁净室多格式解析与搜索回退**：完整解析网易云 `YRC`、QQ 音乐 `QRC`（含 `soso` 双通道防限流回退）、酷狗两步 Hash 精准 `KRC`、`TTML` 与 Enhanced `LRC`（含文档尾部 `[offset:]` 与多时间戳副歌精准归位）；内置跨源官方专辑时长推断与中日/中英译名桥接，拦截彩铃片段、翻唱恶搞与未请求 `Live` 版本。
+  - **封面防残留与实时音频频谱**：内置 SMTC 延迟封面防残留探测、WASAPI 5 柱封面取色频谱，并支持一键只读同步 `Lyricify Fusion` 配置与缓存。
 
 ---
 
@@ -71,8 +75,8 @@ Sill/
 │   └── verify.ps1                # 全量构建 + 4 组 xUnit 测试套件 + 无感 --headless-smoke 验证门禁
 ├── src/
 │   ├── Sill.Contracts/           # 跨模块只读契约、浅/深主题令牌、三模停靠与 IPC 命令定义
-│   ├── Sill.Core.Media/          # GSMTC 音乐优先过滤、系统个性化主题监听、混合时钟、WASAPI 5 段频谱
-│   ├── Sill.Core.Lyrics/         # YRC/QRC/KRC/TTML/LRC 解析、跨源时长/译名校准匹配、SQLite 缓存与迁移
+│   ├── Sill.Core.Media/          # GSMTC 音乐优先过滤、网易云 elog 事件轴/webdb 只读源、混合时钟、主题监听与频谱
+│   ├── Sill.Core.Lyrics/         # YRC/QRC/KRC/TTML/LRC 解析、跨源自动时间对齐、目录校准匹配、SQLite v4 缓存与迁移
 │   ├── Sill.Overlay/             # 双 HWND 宿主、单层通透液态玻璃、局部字形光晕、Ctrl 零位移唤出与 240Hz 渲染
 │   └── Sill.App/                 # 命名管道 IPC、SceneCoordinator、Direct2D1 托盘快捷面板、双主题设置工作台与图标
 └── tests/

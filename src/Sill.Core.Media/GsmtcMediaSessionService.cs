@@ -15,7 +15,7 @@ namespace Sill.Core.Media;
 
 /// <summary>
 /// Null/COMException-safe WinRT GSMTC media session manager with Music-First session filtering,
-/// 3-Tier NetEase v3.1.43 hybrid timeline estimation, cover art palette extraction, and reliable track transport.
+/// NetEase hybrid timeline estimation, cover art palette extraction, and reliable track transport.
 /// </summary>
 public sealed class GsmtcMediaSessionService : IMediaSessionService
 {
@@ -36,6 +36,11 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         SingleWriter = false
     });
     private readonly HybridTimelineClock _clock = new();
+    private sealed record NetEaseTarget(string Session, TrackMetadata Track, PlayState State, double Rate);
+    private readonly NetEaseSessionSource _netEase = new(new(), new());
+    private volatile NetEaseTarget? _netEaseTarget;
+    private NetEaseSample? _netEaseSample;
+    private Task _netEasePoll = Task.CompletedTask;
     private readonly NetEaseUiaProgressProbe _netEaseProbe = new();
     private readonly Dictionary<string, SessionSubscription> _subscriptions = new(StringComparer.Ordinal);
 
@@ -268,6 +273,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
     private async Task RunBackgroundLoopAsync(CancellationToken cancel)
     {
         long freq = Stopwatch.Frequency;
+        long nextElogQpc = 0;
         long nextMaintenanceQpc = Stopwatch.GetTimestamp() + freq;
         long nextManagerRetryQpc = Stopwatch.GetTimestamp() + (freq * 2);
 
@@ -276,9 +282,16 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
             while (!cancel.IsCancellationRequested)
             {
                 long nowQpc = Stopwatch.GetTimestamp();
+                if (nowQpc >= nextElogQpc && _netEaseTarget is { } target && _netEasePoll.IsCompleted)
+                {
+                    nextElogQpc = nowQpc + freq / 4;
+                    // Neither bounded startup replay nor a locked SQLite database blocks SMTC refresh.
+                    _netEasePoll = Task.Run(() => PollNetEaseAsync(target, cancel), cancel);
+                }
                 if (Volatile.Read(ref _refreshRequested) == 0 && nowQpc < nextMaintenanceQpc)
                 {
-                    int waitMs = (int)Math.Clamp((nextMaintenanceQpc - nowQpc) * 1000.0 / freq, 1.0, 250.0);
+                    long deadline = nextElogQpc > nowQpc ? Math.Min(nextMaintenanceQpc, nextElogQpc) : nextMaintenanceQpc;
+                    int waitMs = (int)Math.Clamp((deadline - nowQpc) * 1000.0 / freq, 1.0, 250.0);
                     using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
                     waitCts.CancelAfter(waitMs);
                     try
@@ -328,6 +341,55 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         }
     }
 
+    private async Task PollNetEaseAsync(NetEaseTarget target, CancellationToken cancel)
+    {
+        try
+        {
+            var sample = _netEase.Read(target.Track, target.Rate);
+            await _refreshMutex.WaitAsync(cancel).ConfigureAwait(false);
+            try
+            {
+                var latest = _netEaseTarget;
+                var snapshot = Current;
+                if (_disposed || latest == null || latest.Session != target.Session || latest.Track.Key != target.Track.Key ||
+                    latest.Track.NativeRecordingSource != target.Track.NativeRecordingSource ||
+                    snapshot.SelectedSessionId != target.Session || snapshot.Track?.Key != target.Track.Key ||
+                    snapshot.Clock.Quality is ClockQuality.Reported or ClockQuality.Bridge) return;
+
+                var previous = _netEaseSample;
+                _netEaseSample = sample;
+                if (sample == previous) return;
+                var track = sample.Enrich(latest.Track);
+                if (sample.Playback is { } p)
+                {
+                    if (previous?.Playback is not { } old || old.EventQpc != p.EventQpc ||
+                        old.PlaybackInstanceId != p.PlaybackInstanceId || old.State != p.State ||
+                        old.PositionMs != p.PositionMs || old.Rate != p.Rate || snapshot.Clock.Quality != ClockQuality.EventLog)
+                    {
+                        _clock.OnEventLogTimeline(track.Key, p.PlaybackInstanceId, p.State, p.PositionMs,
+                            track.DurationMs, p.Rate, p.EventQpc, forceSnap: true);
+                    }
+                    else if (track.DurationMs is > 0 && track.DurationMs != snapshot.Track.DurationMs)
+                    {
+                        _clock.UpdateEventLogDuration(track.Key, track.DurationMs.Value);
+                    }
+                }
+                else if (previous?.Playback != null)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    _clock.ReleaseEventLog(now);
+                    _clock.OnSmtcUpdate(track.Key, latest.State, null, null, latest.Rate, now);
+                }
+
+                PublishIfMeaningfullyChanged(target.Session, snapshot.AppId, track, snapshot.Cover,
+                    _clock.Current, snapshot.Controls, snapshot.Sessions);
+            }
+            finally { _refreshMutex.Release(); }
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_disposed) { }
+    }
+
     private async Task RunOneHertzMaintenanceAsync(long transitionQpc, string? transitionSessionId, bool forceRefresh, CancellationToken cancel)
     {
         MediaSnapshot snapshot;
@@ -349,7 +411,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         }
 
         // Tier B: Shallow <=15ms MTA UIA probe ONLY for stock NetEase when Playing/Paused and EndTime == 0
-        if (settings.EnableNetEaseUiaProbe &&
+        if (_netEasePoll.IsCompleted && settings.EnableNetEaseUiaProbe &&
             snapshot.Track is not null &&
             snapshot.AppId is not null &&
             WildcardMatcher.IsMatch(snapshot.AppId, "cloudmusic*") &&
@@ -358,10 +420,10 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         {
             ProbedProgress? probed = await _netEaseProbe.TryProbeNetEaseAsync(
                 trackToken: snapshot.Track.Key.Value,
-                knownDurationMs: _clock.EffectiveDurationMs ?? snapshot.Track.DurationMs,
+                knownDurationMs: snapshot.Track.DurationMs ?? _clock.EffectiveDurationMs,
                 cancel: cancel).ConfigureAwait(false);
 
-            if (probed.HasValue)
+            if (probed.HasValue && _clock.Current.Quality is ClockQuality.StopwatchAnchored or ClockQuality.Probed)
             {
                 long prevRev = _clock.Current.Revision;
                 ClockAnchor updated = _clock.OnProbedTimeline(
@@ -649,6 +711,8 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
 
             if (winner is null)
             {
+                _netEaseTarget = null;
+                _netEaseSample = null;
                 _clock.Reset();
                 CancelArtworkProbes();
                 _artworkCache.Reset();
@@ -699,6 +763,17 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                 }
             }
 
+            bool useNetEase = settings.EnableNetEaseUiaProbe && effectiveTrack != null &&
+                selected.ReportedDurationMs == null && WildcardMatcher.IsMatch(selected.AppId, "cloudmusic*");
+            if (!useNetEase || selected.SessionId != prevSelectedId || prevTrack?.Key != effectiveTrack?.Key ||
+                _netEaseTarget?.Track.NativeRecordingSource != effectiveTrack?.NativeRecordingSource)
+            {
+                _netEaseSample = null;
+                _clock.ReleaseEventLog(nowQpc);
+            }
+            _netEaseTarget = useNetEase ? new(selected.SessionId, effectiveTrack!, selected.State, selected.PlaybackRate) : null;
+            if (_netEaseSample != null && effectiveTrack != null) effectiveTrack = _netEaseSample.Enrich(effectiveTrack);
+
             TrackKey key = effectiveTrack?.Key ?? new TrackKey(string.Empty);
             double? effectiveReportedPositionMs = selected.ReportedPositionMs;
 
@@ -710,7 +785,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                     _clock.Current.Quality == ClockQuality.Reported)
                 {
                     // Static un-timestamped SMTC timeline on a 1Hz poll: keep extrapolating monotonically instead of snapping backward!
-                    effectiveReportedPositionMs = _clock.Current.EvaluateMs(nowQpc, selected.ReportedDurationMs);
+                    effectiveReportedPositionMs = _clock.Current.EvaluateMs(selected.SampleQpc, selected.ReportedDurationMs);
                 }
                 else
                 {
@@ -726,7 +801,8 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                 (transitionSessionId is null || string.Equals(selected.SessionId, transitionSessionId, StringComparison.Ordinal)) &&
                 selected.State != prevPlayState;
 
-            long anchorQpc = (!effectiveReportedPositionMs.HasValue && observedSelectedStateChange && transitionQpc > 0 && transitionQpc <= nowQpc)
+            long anchorQpc = effectiveReportedPositionMs.HasValue ? selected.SampleQpc :
+                (observedSelectedStateChange && transitionQpc > 0 && transitionQpc <= nowQpc)
                 ? transitionQpc
                 : nowQpc;
 
@@ -998,6 +1074,8 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         if (!string.Equals(a.Key.Value, b.Key.Value, StringComparison.Ordinal) ||
             !string.Equals(a.Title, b.Title, StringComparison.Ordinal) ||
             !string.Equals(a.Album, b.Album, StringComparison.Ordinal) ||
+            a.NativeRecordingSource != b.NativeRecordingSource ||
+            a.PlaybackInstanceId != b.PlaybackInstanceId ||
             a.DurationMs != b.DurationMs ||
             a.Artists.Count != b.Artists.Count)
         {
@@ -1013,6 +1091,17 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         }
 
         return true;
+    }
+
+    internal static SourceRef? ParseNetEaseGenre(IEnumerable<string>? genres)
+    {
+        if (genres == null) return null;
+        foreach (string genre in genres)
+        {
+            if (genre?.StartsWith("NCM-", StringComparison.OrdinalIgnoreCase) == true && NetEaseRecording.ValidId(genre[4..]))
+                return new SourceRef(LyricProvider.NetEase, genre[4..]);
+        }
+        return null;
     }
 
     private static async Task<InspectedSession?> InspectSessionSafeAsync(
@@ -1056,6 +1145,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
             long rawPosTicks = 0;
             long rawEndTicks = 0;
             GlobalSystemMediaTransportControlsSessionTimelineProperties? timeline = SafeGetTimeline(session);
+            long sampleQpc = 0;
             if (timeline is not null)
             {
                 TimeSpan span = timeline.EndTime - timeline.StartTime;
@@ -1082,6 +1172,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                         }
                     }
 
+                    sampleQpc = Stopwatch.GetTimestamp();
                     reportedPositionMs = Math.Clamp(basePosMs, 0.0, reportedDurationMs.Value);
                 }
             }
@@ -1108,12 +1199,16 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                 {
                     IReadOnlyList<string> artists = TrackIdentity.SplitArtists(rawArtist);
                     TrackKey key = TrackIdentity.CreateKey(title, artists);
+                    SourceRef? source = null;
+                    try { source = ParseNetEaseGenre(media.Genres); }
+                    catch (COMException) { } // Optional InfLink genre collection.
                     track = new TrackMetadata(
                         Key: key,
                         Title: title,
                         Artists: artists,
                         Album: album,
-                        DurationMs: reportedDurationMs);
+                        DurationMs: reportedDurationMs,
+                        NativeRecordingSource: source);
 
                     // Ensure active music players expose baseline Play/Pause/Next/Prev even if winrt_utils omits control flags
                     if (WildcardMatcher.IsMatch(appId, "cloudmusic*"))
@@ -1132,6 +1227,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
                 Controls: controls,
                 ReportedPositionMs: reportedPositionMs,
                 ReportedDurationMs: reportedDurationMs,
+                SampleQpc: sampleQpc,
                 HasValidLastUpdatedTimestamp: hasValidTimestamp,
                 RawPositionTicks: rawPosTicks,
                 RawEndTimeTicks: rawEndTicks,
@@ -1583,6 +1679,7 @@ public sealed class GsmtcMediaSessionService : IMediaSessionService
         TransportCapabilities Controls,
         double? ReportedPositionMs,
         long? ReportedDurationMs,
+        long SampleQpc,
         bool HasValidLastUpdatedTimestamp,
         long RawPositionTicks,
         long RawEndTimeTicks,

@@ -20,7 +20,7 @@ namespace Sill.Core.Lyrics;
 /// <list type="number">
 /// <item>Manual source override binding</item>
 /// <item>Local sidecar &amp; search-folder inspection (<c>.yrc</c>, <c>.qrc</c>, <c>.krc</c>, <c>.ttml</c>, <c>.lrc</c>)</item>
-/// <item><c>&lt; 5ms</c> SQLite WAL cache (<c>cache.db</c>, schema v3)</item>
+/// <item><c>&lt; 5ms</c> SQLite WAL cache (<c>cache.db</c>, schema v4)</item>
 /// <item>Staggered parallel online race (<c>NetEase</c> t=0ms, <c>QQMusic</c> t=120ms, <c>Kugou</c> t=240ms, <c>LRCLIB</c> t=300ms) with cross-provider catalog duration/alias learning, <c>FlClash</c> <c>4.0s</c> timeout &amp; <c>1x</c> TLS EOF retry</item>
 /// </list>
 /// </summary>
@@ -100,6 +100,14 @@ public sealed class LyricsEngine : ILyricsEngine
             }
         }
 
+        // Native recording identity is a timing reference, not a user-selected lyrics override.
+        if (boundSource is null && track.NativeRecordingSource is { } native && !string.IsNullOrWhiteSpace(native.Id))
+        {
+            LyricsResolveResult? result = await ResolveNativeAsync(track, native, settings, lookupKeys, forceBypassCache, cancel)
+                .ConfigureAwait(false);
+            if (result is not null) return result;
+        }
+
         // 2. Local Sidecar (.yrc / .qrc / .krc / .ttml / .lrc) & LocalSearchFolders
         LyricDocument? localDoc = TryResolveLocalSidecarOrFolder(track, settings);
         if (localDoc is not null)
@@ -157,19 +165,84 @@ public sealed class LyricsEngine : ILyricsEngine
             return new LyricsResolveResult(track.Key, null, "EmptyTrackTitle");
         }
 
-        (LyricDocument? winner, double winnerScore, string diag) = await RaceOnlineProvidersAsync(track, settings, cancel)
-            .ConfigureAwait(false);
+        return await RaceOnlineProvidersAsync(track, settings, lookupKeys, cancel).ConfigureAwait(false);
+    }
 
-        if (winner is not null)
+    private async Task<LyricsResolveResult?> ResolveNativeAsync(
+        TrackMetadata track, SourceRef nativeSource, LyricSettings settings, string[] lookupKeys,
+        bool forceBypassCache, CancellationToken cancel)
+    {
+        string nativeKey = $"native:{(int)nativeSource.Provider}:{nativeSource.Id}|w:{(settings.PreferWordSynced ? 1 : 0)}";
+        string[] keys = [nativeKey, .. lookupKeys];
+        LyricDocument? native = null;
+        if (!forceBypassCache)
         {
-            await TryCacheSafeAsync(lookupKeys, winner, winnerScore, cancel).ConfigureAwait(false);
-            return new LyricsResolveResult(
-                track.Key,
-                ApplyDisplayPreferences(winner, settings.PreferSimplifiedChinese),
-                diag);
+            native = await _cache.TryGetBySourceAsync(nativeSource, cancel).ConfigureAwait(false);
+            if (TrackMatcher.IsStubOrUnrequestedInstrumental(native, track)) native = null;
+            if (native is not null)
+            {
+                if (!settings.PreferWordSynced || native.Sync is SyncLevel.SyllableSynced or SyncLevel.Instrumental)
+                    return Resolve(native, $"CacheHit:NativeExact:{nativeSource.Provider}");
+
+                LyricDocument? cached = await _cache.TryGetByTrackKeysAsync(new[] { nativeKey }, cancel).ConfigureAwait(false)
+                    ?? await _cache.TryGetAlignedByNativeAsync(nativeSource, CrossSourceLyricAligner.AlignmentAlgorithmVersion, cancel)
+                        .ConfigureAwait(false);
+                if (cached?.Source == nativeSource && cached.Sync == SyncLevel.LineSynced)
+                    return Resolve(cached, $"CacheHit:NativeFallback:{nativeSource.Provider}");
+                if (cached?.Sync == SyncLevel.SyllableSynced && settings.EnabledProviders?.Contains(cached.Source.Provider) == true)
+                    return Resolve(cached, $"CacheHit:NativeAligned:{cached.Source.Provider}");
+            }
         }
 
-        return new LyricsResolveResult(track.Key, null, diag);
+        if (native is null)
+        {
+            try
+            {
+                native = await FetchRawBySourceAsync(nativeSource, settings.ProviderTimeoutMs, cancel).ConfigureAwait(false);
+            }
+            catch (Exception) when (!cancel.IsCancellationRequested)
+            {
+                // A failed native lookup must not suppress the normal sidecar/cache/provider fallback.
+                return null;
+            }
+            cancel.ThrowIfCancellationRequested();
+            if (native is null || TrackMatcher.IsStubOrUnrequestedInstrumental(native, track)) return null;
+            if (!settings.PreferWordSynced || native.Sync is SyncLevel.SyllableSynced or SyncLevel.Instrumental)
+            {
+                await TryCacheSafeAsync(keys, native, 1, cancel).ConfigureAwait(false);
+                return Resolve(native, $"NativeExact:{nativeSource.Provider}");
+            }
+            await TryCacheSafeAsync([], native, 1, cancel).ConfigureAwait(false);
+        }
+        if (native.Sync != SyncLevel.LineSynced) return null;
+
+        var enabled = GetOrderedEnabledProviders(settings);
+        enabled.RemoveAll(client => client.Provider == nativeSource.Provider);
+        if (enabled.Count > 0 && !string.IsNullOrWhiteSpace(track.Title))
+        {
+            var race = await CollectOnlineProvidersAsync(track, settings, enabled, allowEarlyExit: false, cancel)
+                .ConfigureAwait(false);
+            foreach (var entry in race.Entries.Where(e => e.Document!.Sync == SyncLevel.SyllableSynced).Take(2))
+            {
+                cancel.ThrowIfCancellationRequested();
+                var alignment = CrossSourceLyricAligner.TryAlign(native, entry.Document!);
+                if (!alignment.Accepted)
+                {
+                    // Even a rejected refresh may have changed the provider's raw lyrics.
+                    // Publish those bytes without binding them, invalidating stale pair hashes.
+                    await TryCacheSafeAsync([], entry.Document!, entry.MatchScore, cancel).ConfigureAwait(false);
+                    continue;
+                }
+                await TryCacheSafeAsync(keys, entry.Document!, entry.MatchScore, cancel, native, alignment).ConfigureAwait(false);
+                return Resolve(alignment.AlignedDocument!,
+                    $"NativeAligned:{entry.Provider}<-{nativeSource.Provider}(shift={alignment.ShiftMs:+#;-#;0}ms,mad={alignment.MadMs:0}ms)");
+            }
+        }
+        await TryCacheSafeAsync(keys, native, 1, cancel).ConfigureAwait(false);
+        return Resolve(native, $"NativeFallback:{nativeSource.Provider}");
+
+        LyricsResolveResult Resolve(LyricDocument doc, string diagnostic) =>
+            new(track.Key, ApplyDisplayPreferences(doc, settings.PreferSimplifiedChinese), diagnostic);
     }
 
     public async Task<IReadOnlyList<LyricCandidate>> SearchAsync(
@@ -269,17 +342,78 @@ public sealed class LyricsEngine : ILyricsEngine
         _ => 0
     };
 
-    private async Task<(LyricDocument? Winner, double Score, string Diagnostic)> RaceOnlineProvidersAsync(
-        TrackMetadata track,
-        LyricSettings settings,
-        CancellationToken cancel)
+    private async Task<LyricsResolveResult> RaceOnlineProvidersAsync(
+        TrackMetadata track, LyricSettings settings, string[] lookupKeys, CancellationToken cancel)
     {
         var enabled = GetOrderedEnabledProviders(settings);
-        if (enabled.Count == 0)
+        if (enabled.Count == 0) return new(track.Key, null, "NoProvidersEnabled");
+        var (validEntries, finalAuthoritativeDurationMs, immediate) = await CollectOnlineProvidersAsync(
+            track, settings, enabled, allowEarlyExit: true, cancel).ConfigureAwait(false);
+        if (validEntries.Count == 0) return new(track.Key, null, "NoMatchingLyricsFound");
+
+        ProviderRaceEntry best = validEntries[0];
+
+        // Post-sort pairwise duration sanity check when authoritative catalog duration was still null:
+        // if a SyllableSynced candidate beat a strictly higher-raw-score non-word candidate via the +0.05 bonus,
+        // ensure their durations do not conflict by > 12s (preventing unseeded short clips from hijacking higher-score full songs).
+        if (!finalAuthoritativeDurationMs.HasValue && settings.PreferWordSynced && best.Document!.Sync == SyncLevel.SyllableSynced)
         {
-            return (null, 0.0, "NoProvidersEnabled");
+            long? bestDur = best.Detail!.Candidate.DurationMs ?? best.Document.InferredDurationMs;
+            if (bestDur is > 0)
+            {
+                ProviderRaceEntry conflictingHigherRaw = validEntries
+                    .Where(e => e.Document!.Sync != SyncLevel.SyllableSynced && e.MatchScore > best.MatchScore)
+                    .OrderByDescending(e => e.MatchScore)
+                    .FirstOrDefault(e =>
+                    {
+                        long? otherDur = e.Detail!.Candidate.DurationMs ?? e.Document!.InferredDurationMs;
+                        return otherDur is > 0 && Math.Abs(bestDur.Value - otherDur.Value) > CatalogDurationConflictToleranceMs;
+                    });
+
+                if (conflictingHigherRaw.Document is not null)
+                {
+                    best = conflictingHigherRaw;
+                }
+            }
         }
 
+        if (settings.PreferWordSynced && best.Document!.Sync == SyncLevel.SyllableSynced)
+        {
+            int winnerPriority = GetProviderOrderIndex(settings.EnabledProviders, best.Provider);
+            var baseline = validEntries
+                .Where(e => e.Document!.Sync == SyncLevel.LineSynced &&
+                            GetProviderOrderIndex(settings.EnabledProviders, e.Provider) < winnerPriority)
+                .OrderBy(e => GetProviderOrderIndex(settings.EnabledProviders, e.Provider))
+                .FirstOrDefault();
+            if (baseline.Document is not null)
+            {
+                var alignment = CrossSourceLyricAligner.TryAlign(baseline.Document, best.Document);
+                if (alignment.Accepted)
+                {
+                    await TryCacheSafeAsync(lookupKeys, best.Document, best.MatchScore, cancel, baseline.Document, alignment)
+                        .ConfigureAwait(false);
+                    return new(track.Key, ApplyDisplayPreferences(alignment.AlignedDocument!, settings.PreferSimplifiedChinese),
+                        $"OnlineRace:{best.Provider}<-{baseline.Provider}(shift={alignment.ShiftMs:+#;-#;0}ms)");
+                }
+                // Very short snippets provide no structural evidence. Preserve the existing generic
+                // ranking for those, but never upgrade an authoritative native ID without a fit.
+                if (alignment.RejectReason != "InsufficientLines")
+                {
+                    await TryCacheSafeAsync([], best.Document, best.MatchScore, cancel).ConfigureAwait(false);
+                    best = baseline;
+                }
+            }
+        }
+
+        await TryCacheSafeAsync(lookupKeys, best.Document!, best.MatchScore, cancel).ConfigureAwait(false);
+        string diagnostic = immediate ? $"OnlineRace:{best.Provider}:Immediate({best.MatchScore:0.00})"
+            : $"OnlineRace:{best.Provider}({best.MatchScore:0.00})";
+        return new(track.Key, ApplyDisplayPreferences(best.Document!, settings.PreferSimplifiedChinese), diagnostic);
+    }
+
+    private static async Task<(List<ProviderRaceEntry> Entries, long? AuthoritativeDurationMs, bool Immediate)> CollectOnlineProvidersAsync(
+        TrackMetadata track, LyricSettings settings, List<ILyricProviderClient> enabled, bool allowEarlyExit, CancellationToken cancel)
+    {
         int timeoutMs = ClampTimeout(settings.ProviderTimeoutMs);
         int minDelay = enabled.Min(p => GetCanonicalStaggerDelayMs(p.Provider));
         bool hasNetEaseProvider = enabled.Any(p => p.Provider == LyricProvider.NetEase);
@@ -364,7 +498,9 @@ public sealed class LyricsEngine : ILyricsEngine
                         candDur is >= TrackMatcher.AuthoritativeStudioMinDurationMs &&
                         (!authDur.HasValue || Math.Abs(candDur.Value - authDur.Value) <= CatalogDurationConflictToleranceMs)));
 
-                if (satisfiesSyncPreference &&
+                // Only the first enabled provider may cancel the race. A fast KRC/QRC cannot
+                // preempt a higher-priority LRC or bypass the alignment step below.
+                if (allowEarlyExit && entry.Provider == enabled[0].Provider && satisfiesSyncPreference &&
                     durationVerified &&
                     entry.MatchScore >= TrackMatcher.HighConfidenceScore &&
                     IsAcceptableAutoCandidate(track, entry.Detail, authDur) &&
@@ -383,17 +519,13 @@ public sealed class LyricsEngine : ILyricsEngine
                         }
                     }
 
-                    return (entry.Document, entry.MatchScore, $"OnlineRace:{entry.Provider}:Immediate({entry.MatchScore:0.00})");
+                    cancel.ThrowIfCancellationRequested();
+                    return ([entry], authDur, true);
                 }
             }
         }
 
         cancel.ThrowIfCancellationRequested();
-
-        if (collected.Count == 0)
-        {
-            return (null, 0.0, "NoMatchingLyricsFound");
-        }
 
         // Re-evaluate all collected entries once cross-provider catalog duration & aliases are known!
         long? finalAuthoritativeDurationMs = context.AuthoritativeDurationMs;
@@ -416,11 +548,6 @@ public sealed class LyricsEngine : ILyricsEngine
                 Detail = updatedDetail,
                 MatchScore = updatedDetail.Candidate.MatchScore
             });
-        }
-
-        if (validEntries.Count == 0)
-        {
-            return (null, 0.0, "NoMatchingLyricsFound");
         }
 
         // If any valid entry agrees with the authoritative catalog duration (within 12s), strictly purge conflicting (> 12s) clips!
@@ -455,33 +582,7 @@ public sealed class LyricsEngine : ILyricsEngine
             settings,
             instrumentalRequested));
 
-        ProviderRaceEntry best = validEntries[0];
-
-        // Post-sort pairwise duration sanity check when authoritative catalog duration was still null:
-        // if a SyllableSynced candidate beat a strictly higher-raw-score non-word candidate via the +0.05 bonus,
-        // ensure their durations do not conflict by > 12s (preventing unseeded short clips from hijacking higher-score full songs).
-        if (!finalAuthoritativeDurationMs.HasValue && settings.PreferWordSynced && best.Document!.Sync == SyncLevel.SyllableSynced)
-        {
-            long? bestDur = best.Detail!.Candidate.DurationMs ?? best.Document.InferredDurationMs;
-            if (bestDur is > 0)
-            {
-                ProviderRaceEntry conflictingHigherRaw = validEntries
-                    .Where(e => e.Document!.Sync != SyncLevel.SyllableSynced && e.MatchScore > best.MatchScore)
-                    .OrderByDescending(e => e.MatchScore)
-                    .FirstOrDefault(e =>
-                    {
-                        long? otherDur = e.Detail!.Candidate.DurationMs ?? e.Document!.InferredDurationMs;
-                        return otherDur is > 0 && Math.Abs(bestDur.Value - otherDur.Value) > CatalogDurationConflictToleranceMs;
-                    });
-
-                if (conflictingHigherRaw.Document is not null)
-                {
-                    best = conflictingHigherRaw;
-                }
-            }
-        }
-
-        return (best.Document!, best.MatchScore, $"OnlineRace:{best.Provider}({best.MatchScore:0.00})");
+        return (validEntries, finalAuthoritativeDurationMs, false);
     }
 
     private static bool BeatsOrTiesAllCollectedEntries(
@@ -799,11 +900,16 @@ public sealed class LyricsEngine : ILyricsEngine
         string[] lookupKeys,
         LyricDocument document,
         double matchScore,
-        CancellationToken cancel)
+        CancellationToken cancel,
+        LyricDocument? nativeReference = null,
+        LyricAlignmentResult? alignment = null)
     {
         try
         {
-            await _cache.PutAsync(lookupKeys, document, matchScore, cancel).ConfigureAwait(false);
+            if (nativeReference is not null && alignment is not null)
+                await _cache.PutAlignedAsync(nativeReference, document, alignment, cancel, lookupKeys, matchScore).ConfigureAwait(false);
+            else
+                await _cache.PutAsync(lookupKeys, document, matchScore, cancel).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {

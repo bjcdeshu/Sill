@@ -28,15 +28,8 @@ public static class YrcParser
             .Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace('\r', '\n');
 
-        int offsetMs = 0;
         string[] rawLines = normalized.Split('\n');
-        foreach (string raw in rawLines)
-        {
-            if (LyricAligner.TryParseOffsetTag(raw.Trim(), out int parsedOffset))
-            {
-                offsetMs = parsedOffset;
-            }
-        }
+        int offsetMs = LyricAligner.ReadDocumentOffset(rawLines);
 
         var parsedLines = new List<LyricLine>();
 

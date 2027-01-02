@@ -809,4 +809,85 @@ public sealed class SceneCoordinatorTests
             AppliedImportFingerprints: Array.Empty<string>()));
         Assert.Equal(AppearanceSettings.LegacyDefaultGlassTintArgb, explicit54OnV3.Settings.Appearance.GlassTintArgb);
     }
+
+    [Fact]
+    public async Task LateArrivingNativeRecordingSource_TriggersReresolution_AndPreservesAuthoritativeDuration()
+    {
+        var time = new FakeTimeSource();
+        var media = new FakeMediaModule();
+        var lyrics = new FakeLyricsModule();
+        var overlay = new FakeOverlayModule();
+
+        var observedNativeIds = new List<string?>();
+        var secondResolveGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        lyrics.OnResolve = (track, _, _, _) =>
+        {
+            observedNativeIds.Add(track.NativeRecordingSource?.Id);
+            if (track.NativeRecordingSource is { Provider: LyricProvider.NetEase, Id: "28566363" })
+            {
+                var alignedDoc = new LyricDocument(
+                    new SourceRef(LyricProvider.Kugou, "136799229:aligned"),
+                    SyncLevel.SyllableSynced,
+                    289_149,
+                    new[] { new LyricLine("夕闇迫る雲の上", 330, 6500, Array.Empty<LyricSyllable>()) });
+                secondResolveGate.TrySetResult(true);
+                return Task.FromResult(new LyricsResolveResult(track.Key, alignedDoc, "NativeAligned:Kugou<-NetEase"));
+            }
+
+            var initialDoc = new LyricDocument(
+                new SourceRef(LyricProvider.Kugou, "136799229:raw"),
+                SyncLevel.SyllableSynced,
+                289_149,
+                new[] { new LyricLine("夕闇迫る雲の上", 1761, 6711, Array.Empty<LyricSyllable>()) });
+            return Task.FromResult(new LyricsResolveResult(track.Key, initialDoc, "OnlineRace:Kugou"));
+        };
+
+        using var coordinator = new SceneCoordinator(media, lyrics, overlay, @"C:\Temp\SillV040NativeSourceTest", new NoOpStartupRegistrationService(), time);
+        await coordinator.StartAsync();
+
+        var trackKey = new TrackKey("テルーの唄|手嶌葵");
+        var initialTrack = new TrackMetadata(trackKey, "テルーの唄", new[] { "手嶌葵" }, string.Empty, DurationMs: null);
+        media.EmitMedia(new MediaSnapshot(
+            Generation: 1,
+            SelectedSessionId: "cloudmusic.exe",
+            AppId: "cloudmusic.exe",
+            Track: initialTrack,
+            Cover: null,
+            Clock: new ClockAnchor(1, time.GetTimestamp(), 0, 1.0, 0, 0, PlayState.Playing, ClockQuality.StopwatchAnchored),
+            Controls: TransportCapabilities.Play | TransportCapabilities.Pause,
+            Sessions: Array.Empty<SessionSummary>()));
+
+        await Task.Delay(50);
+        Assert.Single(observedNativeIds);
+        Assert.Null(observedNativeIds[0]);
+        Assert.Single(media.NotifiedDurations); // External duration notified while track.DurationMs was null
+
+        // Late-arriving elog/webdb enrichment attaches NativeRecordingSource + authoritative DurationMs + EventLog clock
+        var enrichedTrack = initialTrack with
+        {
+            DurationMs = 289_120,
+            NativeRecordingSource = new SourceRef(LyricProvider.NetEase, "28566363"),
+            PlaybackInstanceId = "28566363_0SWWZ9"
+        };
+        media.EmitMedia(new MediaSnapshot(
+            Generation: 2,
+            SelectedSessionId: "cloudmusic.exe",
+            AppId: "cloudmusic.exe",
+            Track: enrichedTrack,
+            Cover: null,
+            Clock: new ClockAnchor(2, time.GetTimestamp(), 0, 1.0, 0, 0, PlayState.Playing, ClockQuality.EventLog),
+            Controls: TransportCapabilities.Play | TransportCapabilities.Pause,
+            Sessions: Array.Empty<SessionSummary>()));
+
+        await secondResolveGate.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await Task.Delay(40);
+
+        Assert.Equal(2, observedNativeIds.Count);
+        Assert.Equal("28566363", observedNativeIds[1]);
+        Assert.Equal(330, coordinator.CurrentScene.Lyrics?.Lines[0].StartMs);
+        // Authoritative track.DurationMs was already known on second resolve -> MUST NOT push foreign inferred duration to clock!
+        Assert.Single(media.NotifiedDurations);
+        Assert.Equal("网易云事件轴", Sill.App.UI.Pages.PlayersAndFilteringPage.FormatClockQuality(ClockQuality.EventLog));
+    }
 }

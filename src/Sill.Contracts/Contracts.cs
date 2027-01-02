@@ -95,7 +95,8 @@ public enum ClockQuality
     StopwatchAnchored = 1,
     Probed = 2,
     Reported = 3,
-    Bridge = 4
+    Bridge = 4,
+    EventLog = 5
 }
 
 public enum LyricProvider
@@ -192,7 +193,9 @@ public sealed record TrackMetadata(
     string Album,
     long? DurationMs,
     SourceRef? ExactSource = null,
-    string? LocalMediaPath = null)
+    string? LocalMediaPath = null,
+    SourceRef? NativeRecordingSource = null,
+    string? PlaybackInstanceId = null)
 {
     public string PrimaryArtist => Artists.Count > 0 ? string.Join(" / ", Artists) : string.Empty;
 }

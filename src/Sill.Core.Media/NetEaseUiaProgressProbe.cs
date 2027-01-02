@@ -92,6 +92,10 @@ public static class TimecodeParser
         return true;
     }
 
+    internal static bool IsGenericThousandScale(double span, long? knownDurationMs) =>
+        Math.Abs(span - 1000) < 0.5 &&
+        (knownDurationMs is null || Math.Abs(knownDurationMs.Value / 1000.0 - span) > 2.5);
+
     public static bool TryConvertRangeValue(
         double value,
         double minimum,
@@ -108,6 +112,7 @@ public static class TimecodeParser
         }
 
         double span = maximum - minimum;
+        if (IsGenericThousandScale(span, knownDurationMs)) return false;
         double normalizedOffset = Math.Clamp(value - minimum, 0.0, span);
 
         // Case 1: Slider reports milliseconds directly (e.g. max = 215000)
@@ -681,6 +686,8 @@ public sealed class NetEaseUiaProgressProbe : IDisposable
         {
             return false;
         }
+
+        if (TimecodeParser.IsGenericThousandScale(maximum - minimum, knownDurationMs)) return false;
 
         // Explicitly reject volume / sound / speed / equalizer sliders
         if (ContainsAnyToken(automationId, "vol", "sound", "mute", "audio", "speed", "rate", "pitch", "音量", "声音", "静音", "倍速") ||

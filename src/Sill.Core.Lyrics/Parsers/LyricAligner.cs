@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Sill.Contracts;
+using Sill.Core.Lyrics.Matching;
 
 namespace Sill.Core.Lyrics.Parsers;
 
@@ -85,7 +86,7 @@ public static partial class LyricAligner
             ordered = MergeOverlays(ordered, translations, romanizations);
         }
 
-        SyncLevel sync = DetermineSyncLevel(ordered);
+        SyncLevel sync = DetermineSyncLevel(ordered, source.Provider);
         long? inferredDuration = explicitDurationMs;
         if (!inferredDuration.HasValue || inferredDuration.Value <= 0)
         {
@@ -160,18 +161,13 @@ public static partial class LyricAligner
             ? innerQrc!
             : UnescapeEntities(rawOverlay);
 
-        int offsetMs = 0;
-        foreach (string rawLine in unescaped.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n'))
+        string[] rawLines = unescaped.TrimStart('\uFEFF').Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
+        int offsetMs = ReadDocumentOffset(rawLines);
+        foreach (string rawLine in rawLines)
         {
             string line = rawLine.Trim();
             if (line.Length == 0)
             {
-                continue;
-            }
-
-            if (TryParseOffsetTag(line, out int parsedOffset))
-            {
-                offsetMs = parsedOffset;
                 continue;
             }
 
@@ -191,7 +187,7 @@ public static partial class LyricAligner
                 body = YrcOrQrcWordTagRegex().Replace(body, string.Empty).Trim();
                 if (IsMeaningfulOverlay(body))
                 {
-                    result.Add(new TimedOverlayLine(Math.Max(0, startMs - offsetMs), body));
+                    result.Add(new TimedOverlayLine(ApplyOffset(startMs, offsetMs), body));
                 }
 
                 continue;
@@ -207,7 +203,7 @@ public static partial class LyricAligner
                 {
                     if (m.Index == textStart && TryParseLrcTimestampMatch(m, out long ts))
                     {
-                        timestamps.Add(Math.Max(0, ts - offsetMs));
+                        timestamps.Add(ApplyOffset(ts, offsetMs));
                         textStart = m.Index + m.Length;
                     }
                     else
@@ -282,6 +278,16 @@ public static partial class LyricAligner
         {
             return false;
         }
+    }
+
+    internal static int ReadDocumentOffset(string[] lines)
+    {
+        for (int i = lines.Length - 1; i >= 0; i--)
+        {
+            if (TryParseOffsetTag(lines[i].Trim(), out int offset)) return offset;
+        }
+
+        return 0;
     }
 
     public static bool TryParseOffsetTag(string line, out int offsetMs)
@@ -367,6 +373,8 @@ public static partial class LyricAligner
         IReadOnlyList<TimedOverlayLine>? translations,
         IReadOnlyList<TimedOverlayLine>? romanizations)
     {
+        var usedTranslations = new HashSet<int>();
+        var usedRomanizations = new HashSet<int>();
         var updated = new List<LyricLine>(mainLines.Count);
         for (int i = 0; i < mainLines.Count; i++)
         {
@@ -380,8 +388,8 @@ public static partial class LyricAligner
             long start = line.StartMs.Value;
             long? nextStart = (i + 1 < mainLines.Count) ? mainLines[i + 1].StartMs : null;
 
-            string? trans = line.Translation ?? FindBestOverlay(translations, start, nextStart);
-            string? roma = line.Romanization ?? FindBestOverlay(romanizations, start, nextStart);
+            string? trans = line.Translation ?? FindBestOverlay(translations, usedTranslations, start, nextStart);
+            string? roma = line.Romanization ?? FindBestOverlay(romanizations, usedRomanizations, start, nextStart);
 
             if (!string.Equals(trans, line.Translation, StringComparison.Ordinal) ||
                 !string.Equals(roma, line.Romanization, StringComparison.Ordinal))
@@ -397,7 +405,7 @@ public static partial class LyricAligner
         return updated;
     }
 
-    private static string? FindBestOverlay(IReadOnlyList<TimedOverlayLine>? overlays, long lineStartMs, long? nextLineStartMs)
+    private static string? FindBestOverlay(IReadOnlyList<TimedOverlayLine>? overlays, HashSet<int> used, long lineStartMs, long? nextLineStartMs)
     {
         if (overlays is null || overlays.Count == 0)
         {
@@ -405,11 +413,13 @@ public static partial class LyricAligner
         }
 
         const long maxToleranceMs = 550;
-        TimedOverlayLine? best = null;
+        int best = -1;
         long bestDiff = long.MaxValue;
 
-        foreach (TimedOverlayLine item in overlays)
+        for (int i = 0; i < overlays.Count; i++)
         {
+            if (used.Contains(i)) continue;
+            TimedOverlayLine item = overlays[i];
             long diff = Math.Abs(item.StartMs - lineStartMs);
             if (diff <= maxToleranceMs && diff < bestDiff)
             {
@@ -421,7 +431,7 @@ public static partial class LyricAligner
                 }
 
                 bestDiff = diff;
-                best = item;
+                best = i;
                 if (diff == 0)
                 {
                     break;
@@ -429,10 +439,26 @@ public static partial class LyricAligner
             }
         }
 
-        return best?.Text;
+        if (best < 0) return null;
+        used.Add(best);
+        return overlays[best].Text;
     }
 
-    private static SyncLevel DetermineSyncLevel(List<LyricLine> lines)
+    [GeneratedRegex(@"^(?:[词詞曲]\s*[:：]|混音|[录錄]音|吉他|[贝貝]斯|弦[乐樂]|[艺藝][术術][总總][监監]|和音|黑管|[长長]笛)")]
+    private static partial Regex AdditionalCreditRegex();
+
+    internal static bool IsTimedVocal(LyricLine line, LyricProvider provider, bool leading)
+    {
+        if (line.StartMs is null || line.IsBackgroundVocal || string.IsNullOrWhiteSpace(line.Text)) return false;
+        string text = line.Text.Trim();
+        if (TrackMatcher.IsCreditOnlyLine(text) || AdditionalCreditRegex().IsMatch(text)) return false;
+
+        // Kugou/QQ often encode the artist and title as a timed, even syllabified, first line.
+        return !leading || provider is not (LyricProvider.Kugou or LyricProvider.QQMusic) ||
+               !(text.Contains(" - ", StringComparison.Ordinal) || text.Contains(" – ", StringComparison.Ordinal));
+    }
+
+    private static SyncLevel DetermineSyncLevel(List<LyricLine> lines, LyricProvider provider)
     {
         if (lines.Count == 0)
         {
@@ -448,7 +474,17 @@ public static partial class LyricAligner
             }
         }
 
-        if (lines.Any(l => l.Syllables.Count > 0))
+        int vocalLines = 0, syllableLines = 0, maxSyllables = 0;
+        foreach (LyricLine line in lines)
+        {
+            if (!IsTimedVocal(line, provider, vocalLines == 0)) continue;
+            vocalLines++;
+            if (line.Syllables.Count > 0) syllableLines++;
+            maxSyllables = Math.Max(maxSyllables, line.Syllables.Count);
+        }
+
+        // Preserve short mixed Enhanced LRC samples with a fully timed phrase and repeated refrain.
+        if (syllableLines > 0 && (syllableLines * 3 >= vocalLines || (vocalLines <= 4 && maxSyllables >= 3)))
         {
             return SyncLevel.SyllableSynced;
         }

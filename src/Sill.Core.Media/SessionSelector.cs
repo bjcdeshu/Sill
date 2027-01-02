@@ -381,6 +381,7 @@ public static class SessionSelector
             StateTier: stateTier,
             HasMetadata: candidate.HasTrackMetadata,
             InvertedPriorityRank: int.MaxValue - priorityIndex,
+            HasReportedTimeline: candidate.HasReportedTimeline,
             IsStickyPrevious: isSticky,
             IsSystemCurrent: candidate.IsSystemCurrent);
     }
@@ -414,6 +415,7 @@ public static class SessionSelector
         int StateTier,
         bool HasMetadata,
         int InvertedPriorityRank,
+        bool HasReportedTimeline,
         bool IsStickyPrevious,
         bool IsSystemCurrent) : IComparable<SessionScore>
     {
@@ -438,7 +440,11 @@ public static class SessionSelector
             cmp = InvertedPriorityRank.CompareTo(other.InvertedPriorityRank);
             if (cmp != 0) return cmp;
 
-            // 5. Sticky previous session avoids jarring jumps on tie
+            // Prefer a timeline-capable session (e.g. InfLink) over its metadata-only twin.
+            cmp = HasReportedTimeline.CompareTo(other.HasReportedTimeline);
+            if (cmp != 0) return cmp;
+
+            // Sticky previous session avoids jarring jumps on tie
             cmp = IsStickyPrevious.CompareTo(other.IsStickyPrevious);
             if (cmp != 0) return cmp;
 

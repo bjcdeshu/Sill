@@ -56,20 +56,15 @@ public static class QrcParser
         string? resolvedTrans = DecodeOptionalQrcOverlay(translationPayload);
         string? resolvedRoma = DecodeOptionalQrcOverlay(romanizationPayload);
 
-        int offsetMs = 0;
+        string[] rawLines = bodyText.Split('\n');
+        int offsetMs = LyricAligner.ReadDocumentOffset(rawLines);
         var parsedLines = new List<LyricLine>();
 
-        foreach (string rawLine in bodyText.Split('\n'))
+        foreach (string rawLine in rawLines)
         {
             string line = rawLine.Trim();
             if (line.Length == 0)
             {
-                continue;
-            }
-
-            if (LyricAligner.TryParseOffsetTag(line, out int parsedOffset))
-            {
-                offsetMs = parsedOffset;
                 continue;
             }
 

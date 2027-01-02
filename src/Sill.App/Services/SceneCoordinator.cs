@@ -911,6 +911,7 @@ public sealed class SceneCoordinator : IDisposable
     {
         TrackKey? prevKey = _media.Track?.Key;
         long? prevDurationMs = _media.Track?.DurationMs;
+        SourceRef? prevNativeSource = _media.Track?.NativeRecordingSource;
         PlayState prevPlayState = _media.Clock.State;
         _media = nextMedia;
 
@@ -949,19 +950,33 @@ public sealed class SceneCoordinator : IDisposable
                 _toastUntilQpc = null;
             }
         }
-        else if (nextMedia.Track is { DurationMs: long newlyKnownDurationMs and > 0 } updatedTrack &&
-                 prevDurationMs is null or <= 0 &&
+        else if (nextMedia.Track is { } updatedTrack &&
                  !string.IsNullOrWhiteSpace(updatedTrack.Title))
         {
-            // When NetEase UIA probe discovers real DurationMs mid-song on a previously duration-less track,
-            // re-resolve if no lyrics were found yet OR if an earlier duration-less guess mismatched by > 12s!
-            bool durationMismatched = _currentLyrics?.InferredDurationMs is long inferredMs &&
-                                      Math.Abs(inferredMs - newlyKnownDurationMs) > 12_000;
-            if (_currentLyrics is null || durationMismatched)
+            bool nativeSourceUpdated = updatedTrack.NativeRecordingSource is not null &&
+                                       !Equals(prevNativeSource, updatedTrack.NativeRecordingSource);
+
+            if (nativeSourceUpdated)
             {
+                // Exact recording identity (e.g. NetEase songId from elog/webdb or InfLink-rs SMTC) arrived for the current track:
+                // re-resolve immediately so native-first + cross-source auto-alignment runs (honoring ManualBinding & <5ms native cache).
                 trackToResolve = updatedTrack;
                 shouldResolve = true;
-                forceBypassCache = false; // LyricsEngine checks exact |d:<bucket> cache first, then rejects conflicting raw-key hits!
+                forceBypassCache = false;
+            }
+            else if (updatedTrack.DurationMs is long newlyKnownDurationMs and > 0 &&
+                     prevDurationMs is null or <= 0)
+            {
+                // When NetEase probe discovers real DurationMs mid-song on a previously duration-less track,
+                // re-resolve if no lyrics were found yet OR if an earlier duration-less guess mismatched by > 12s!
+                bool durationMismatched = _currentLyrics?.InferredDurationMs is long inferredMs &&
+                                          Math.Abs(inferredMs - newlyKnownDurationMs) > 12_000;
+                if (_currentLyrics is null || durationMismatched)
+                {
+                    trackToResolve = updatedTrack;
+                    shouldResolve = true;
+                    forceBypassCache = false; // LyricsEngine checks exact |d:<bucket> cache first, then rejects conflicting raw-key hits!
+                }
             }
         }
 
@@ -1096,7 +1111,8 @@ public sealed class SceneCoordinator : IDisposable
 
             if (applied)
             {
-                if (resolved.Document?.InferredDurationMs is long inferredMs and > 0)
+                if (track.DurationMs is null or <= 0 &&
+                    resolved.Document?.InferredDurationMs is long inferredMs and > 0)
                 {
                     _mediaService.NotifyExternalTrackDuration(resolved.Key, inferredMs);
                 }

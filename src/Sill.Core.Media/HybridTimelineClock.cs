@@ -6,10 +6,8 @@ using Sill.Contracts;
 namespace Sill.Core.Media;
 
 /// <summary>
-/// 3-Tier QPC-anchored playback clock estimator:
-/// - Tier A (Reported / Bridge): PLL phase-slew when SMTC reports EndTime &gt; 0 (15ms deadband, ±5% bounded slew, &gt;250ms hard seek snap, ±0.5% near-unity drift clamp).
-/// - Tier B (Probed): Read-only shallow UIA progress updates for stock NetEase v3.1.43 to catch mid-song seeks while preserving monotonic QPC extrapolation when minimized.
-/// - Tier C (StopwatchAnchored): Zero-timeline monotonic QPC fallback anchored at track switch / play resume, clamped to NotifyExternalTrackDuration.
+/// QPC playback clock. Reported and bridge samples take priority over native events,
+/// followed by coarse UIA probes and finally stopwatch extrapolation.
 /// </summary>
 public sealed class HybridTimelineClock
 {
@@ -26,6 +24,9 @@ public sealed class HybridTimelineClock
     private ClockAnchor _anchor = ClockAnchor.Empty;
     private long _revision;
     private long? _reportedDurationMs;
+    private long? _eventLogDurationMs;
+    private string? _playbackInstanceId;
+    private double _playbackRate = 1;
     private long? _probedDurationMs;
     private long? _externalDurationMs;
 
@@ -55,10 +56,7 @@ public sealed class HybridTimelineClock
     {
         lock (_gate)
         {
-            _trackKey = new TrackKey(string.Empty);
-            _reportedDurationMs = null;
-            _probedDurationMs = null;
-            _externalDurationMs = null;
+            ChangeTrackUnsafe(new TrackKey(string.Empty));
             _revision++;
             _anchor = new ClockAnchor(_revision, Stopwatch.GetTimestamp(), 0, 0, 0, 0, PlayState.Unknown, ClockQuality.Unknown);
         }
@@ -88,10 +86,21 @@ public sealed class HybridTimelineClock
             bool trackChanged = !string.Equals(_trackKey.Value, trackKey.Value, StringComparison.Ordinal);
             if (trackChanged)
             {
-                _trackKey = trackKey;
-                _reportedDurationMs = null;
-                _probedDurationMs = null;
-                _externalDurationMs = null;
+                ChangeTrackUnsafe(trackKey);
+            }
+            else if (!reportedPositionMs.HasValue || reportedDurationMs is not > 0)
+            {
+                // SMTC state can precede both audio start and the end of the pause fade.
+                if (_anchor.Quality == ClockQuality.EventLog) return _anchor;
+                if (_anchor.Quality == ClockQuality.Bridge)
+                {
+                    if (state != PlayState.Unknown && state != _anchor.State)
+                    {
+                        ApplyPllUpdateUnsafe(_anchor.EvaluateMs(nowQpc), state == PlayState.Playing ? _playbackRate : 0,
+                            state, ClockQuality.Bridge, true, HardSeekSnapThresholdMs, nowQpc);
+                    }
+                    return _anchor;
+                }
             }
 
             bool hasReportedTimeline = reportedDurationMs.HasValue && reportedDurationMs.Value > 0 && reportedPositionMs.HasValue;
@@ -99,13 +108,13 @@ public sealed class HybridTimelineClock
             {
                 _reportedDurationMs = reportedDurationMs;
                 double clampedTarget = ClampPosition(reportedPositionMs!.Value, GetEffectiveDurationUnsafe());
-                double effectiveRate = NormalizeRate(state, reportedRate);
+                double effectiveRate = RememberRate(state, reportedRate);
                 ApplyPllUpdateUnsafe(
                     targetPositionMs: clampedTarget,
                     effectiveRate: effectiveRate,
                     state: state,
                     quality: ClockQuality.Reported,
-                    forceSnap: trackChanged || _anchor.Quality is ClockQuality.Unknown or ClockQuality.StopwatchAnchored,
+                    forceSnap: trackChanged || _anchor.Quality != ClockQuality.Reported,
                     hardSeekThresholdMs: HardSeekSnapThresholdMs,
                     nowQpc: nowQpc);
                 return _anchor;
@@ -114,7 +123,7 @@ public sealed class HybridTimelineClock
             // Stock NetEase v3.1.43 path: SMTC omits timeline (EndTime == 0, Position == 0).
             // Clear any stale reported duration so UIA probed or external lyric duration takes over cleanly.
             _reportedDurationMs = null;
-            double stopwatchRate = state == PlayState.Playing ? 1.0 : 0.0;
+            double stopwatchRate = RememberRate(state, reportedRate);
 
             if (trackChanged || _anchor.Quality == ClockQuality.Unknown)
             {
@@ -136,11 +145,9 @@ public sealed class HybridTimelineClock
                 ? ClockQuality.Probed
                 : ClockQuality.StopwatchAnchored;
 
-            long? effectiveDur = GetEffectiveDurationUnsafe();
-
-            if (_anchor.State != state || _anchor.Quality != preservedQuality)
+            if (_anchor.State != state || _anchor.Quality != preservedQuality || _anchor.Rate != stopwatchRate)
             {
-                double currentPos = _anchor.EvaluateMs(nowQpc, effectiveDur);
+                double currentPos = _anchor.EvaluateMs(nowQpc, AuthoritativeDurationMs);
                 // If Stopped -> Playing on same track, restart from 0
                 if (_anchor.State == PlayState.Stopped && state == PlayState.Playing)
                 {
@@ -164,6 +171,54 @@ public sealed class HybridTimelineClock
         }
     }
 
+    public ClockAnchor OnEventLogTimeline(
+        TrackKey trackKey, string? playbackInstanceId, PlayState state, double positionMs,
+        long? durationMs, double rate, long eventQpc, bool forceSnap = false)
+    {
+        lock (_gate)
+        {
+            if (string.IsNullOrEmpty(trackKey.Value)) return _anchor;
+            bool changed = _trackKey != trackKey;
+            if (!changed && _anchor.Quality is ClockQuality.Reported or ClockQuality.Bridge) return _anchor;
+            if (changed) ChangeTrackUnsafe(trackKey);
+
+            if (!string.IsNullOrWhiteSpace(playbackInstanceId) && _playbackInstanceId != playbackInstanceId)
+            {
+                _playbackInstanceId = playbackInstanceId;
+                _eventLogDurationMs = null;
+                _probedDurationMs = null;
+                forceSnap = true;
+            }
+
+            if (durationMs is > 0) _eventLogDurationMs = durationMs;
+            ApplyPllUpdateUnsafe(ClampPosition(positionMs, _eventLogDurationMs), RememberRate(state, rate),
+                state, ClockQuality.EventLog, changed || forceSnap || _anchor.Quality != ClockQuality.EventLog,
+                HardSeekSnapThresholdMs, eventQpc);
+            return _anchor;
+        }
+    }
+
+    internal void UpdateEventLogDuration(TrackKey key, long durationMs)
+    {
+        lock (_gate)
+        {
+            if (_trackKey == key && _anchor.Quality == ClockQuality.EventLog) _eventLogDurationMs = durationMs;
+        }
+    }
+
+    // Only explicit loss of the log (exit, rotation without a seed, opt-out) relinquishes its clock.
+    internal void ReleaseEventLog(long nowQpc)
+    {
+        lock (_gate)
+        {
+            if (_anchor.Quality != ClockQuality.EventLog) return;
+            _anchor = new ClockAnchor(++_revision, nowQpc, _anchor.EvaluateMs(nowQpc, AuthoritativeDurationMs),
+                _anchor.Rate, 0, 0, _anchor.State, ClockQuality.StopwatchAnchored);
+            _eventLogDurationMs = null;
+            _playbackInstanceId = null;
+        }
+    }
+
     /// <summary>
     /// Tier B update from the shallow time-boxed NetEase UIA progress probe (or Tier A+ localhost bridge).
     /// </summary>
@@ -183,22 +238,22 @@ public sealed class HybridTimelineClock
             }
 
             // Do not downgrade Tier A Reported timeline with coarse 1s UIA probes
-            if (_anchor.Quality == ClockQuality.Reported && quality == ClockQuality.Probed)
+            if (quality is not (ClockQuality.Probed or ClockQuality.Bridge) ||
+                (quality == ClockQuality.Probed && _anchor.Quality is ClockQuality.Reported or ClockQuality.Bridge or ClockQuality.EventLog))
             {
                 return _anchor;
             }
 
             if (probedDurationMs.HasValue && probedDurationMs.Value > 0)
             {
-                _probedDurationMs = probedDurationMs.Value;
+                if (quality == ClockQuality.Bridge) _reportedDurationMs = probedDurationMs;
+                else _probedDurationMs = probedDurationMs;
             }
 
-            double clampedTarget = ClampPosition(probedPositionMs, GetEffectiveDurationUnsafe());
-            double effectiveRate = _anchor.State == PlayState.Playing ? 1.0 : 0.0;
+            double clampedTarget = ClampPosition(probedPositionMs, AuthoritativeDurationMs);
+            double effectiveRate = _anchor.State == PlayState.Playing ? _playbackRate : 0.0;
 
-            // UIA text labels often have 1-second quantization (~500-900ms rounding jitter).
-            // Use a wider 1150ms snap threshold for coarse Probed updates unless transitioning from Stopwatch after a real seek,
-            // while slewing small sub-second drift gently and snapping immediately on >= 1200ms user seeks!
+            // Allow 1-second UIA label quantization inside its deadband.
             double seekSnapThreshold = quality == ClockQuality.Bridge ? HardSeekSnapThresholdMs : 1200.0;
             double deadband = quality == ClockQuality.Bridge ? DeadbandMs : 450.0;
 
@@ -237,7 +292,7 @@ public sealed class HybridTimelineClock
                 return _anchor;
             }
 
-            double clamped = ClampPosition(targetPositionMs, GetEffectiveDurationUnsafe());
+            double clamped = ClampPosition(targetPositionMs, AuthoritativeDurationMs);
             double rate = _anchor.State == PlayState.Playing ? (_anchor.Rate > 0 ? _anchor.Rate : 1.0) : 0.0;
             _revision++;
             _anchor = new ClockAnchor(
@@ -255,7 +310,7 @@ public sealed class HybridTimelineClock
 
     /// <summary>
     /// Records external track duration (e.g. from resolved LyricDocument.InferredDurationMs) to clamp Tier C Stopwatch extrapolation.
-    /// Returns true if the active ClockAnchor had already exceeded the clamp and was adjusted.
+    /// Returns true when the new soft limit clips the current reading. The underlying clock keeps running.
     /// </summary>
     public bool NotifyExternalDuration(TrackKey key, long inferredDurationMs, long nowQpc, out ClockAnchor updatedAnchor)
     {
@@ -269,27 +324,10 @@ public sealed class HybridTimelineClock
                 return false;
             }
 
+            bool changed = _externalDurationMs != inferredDurationMs;
             _externalDurationMs = inferredDurationMs;
-            long? effectiveDur = GetEffectiveDurationUnsafe();
-            double rawCurrent = _anchor.EvaluateMs(nowQpc, clampDurationMs: null);
-            if (effectiveDur.HasValue && rawCurrent > effectiveDur.Value)
-            {
-                _revision++;
-                _anchor = new ClockAnchor(
-                    Revision: _revision,
-                    AtQpc: nowQpc,
-                    PositionMs: effectiveDur.Value,
-                    Rate: 0.0,
-                    SlewRate: 0.0,
-                    SlewForMs: 0.0,
-                    State: _anchor.State,
-                    Quality: _anchor.Quality);
-                updatedAnchor = _anchor;
-                return true;
-            }
-
             updatedAnchor = _anchor;
-            return false;
+            return changed && AuthoritativeDurationMs is null && _anchor.EvaluateMs(nowQpc) > inferredDurationMs;
         }
     }
 
@@ -303,7 +341,7 @@ public sealed class HybridTimelineClock
         long nowQpc,
         double customDeadbandMs = DeadbandMs)
     {
-        long? durationClamp = GetEffectiveDurationUnsafe();
+        long? durationClamp = AuthoritativeDurationMs;
         double predictedMs = _anchor.EvaluateMs(nowQpc, durationClamp);
         double errorMs = targetPositionMs - predictedMs;
         double absErrorMs = Math.Abs(errorMs);
@@ -312,7 +350,8 @@ public sealed class HybridTimelineClock
         bool rateChanged = Math.Abs(_anchor.Rate - effectiveRate) > 1e-4;
         bool qualityChanged = _anchor.Quality != quality;
 
-        if (forceSnap || state != PlayState.Playing || absErrorMs > hardSeekThresholdMs)
+        if (forceSnap || state != PlayState.Playing || absErrorMs > hardSeekThresholdMs ||
+            (absErrorMs > customDeadbandMs && absErrorMs > MaxSlewWindowMs * MaxSlewRate))
         {
             // Avoid redundant revision bumps if paused at the exact same millisecond
             if (!forceSnap &&
@@ -362,12 +401,6 @@ public sealed class HybridTimelineClock
         double clampedSlewRate = Math.Clamp(desiredSlewRate, -MaxSlewRate, MaxSlewRate);
         double slewWindowMs = Math.Min(MaxSlewWindowMs, Math.Abs(errorMs / clampedSlewRate));
 
-        // If error exceeds even MaxSlewWindowMs * MaxSlewRate (100ms), snap residual or extend up to hardSeekThresholdMs
-        if (Math.Abs(clampedSlewRate * slewWindowMs) < absErrorMs)
-        {
-            slewWindowMs = Math.Abs(errorMs / clampedSlewRate);
-        }
-
         _revision++;
         _anchor = new ClockAnchor(
             Revision: _revision,
@@ -380,18 +413,15 @@ public sealed class HybridTimelineClock
             Quality: quality);
     }
 
-    private static double NormalizeRate(PlayState state, double reportedRate)
+    private double RememberRate(PlayState state, double reportedRate)
     {
-        if (state != PlayState.Playing)
-        {
-            return 0.0;
-        }
+        if (state != PlayState.Playing) return 0;
+        if (double.IsFinite(reportedRate) && reportedRate > 0) _playbackRate = NormalizeRate(reportedRate);
+        return _playbackRate;
+    }
 
-        if (double.IsNaN(reportedRate) || double.IsInfinity(reportedRate) || reportedRate <= 0.0)
-        {
-            return 1.0;
-        }
-
+    private static double NormalizeRate(double reportedRate)
+    {
         // Clamp near-unity clock jitter within ±0.5% while allowing deliberate 1.25x/1.5x/2.0x speeds
         if (Math.Abs(reportedRate - 1.0) <= 0.05)
         {
@@ -416,8 +446,8 @@ public sealed class HybridTimelineClock
         return positionMs;
     }
 
-    private long? GetEffectiveDurationUnsafe() =>
-        _reportedDurationMs ?? _probedDurationMs ?? _externalDurationMs;
+    private long? AuthoritativeDurationMs => _reportedDurationMs ?? _eventLogDurationMs ?? _probedDurationMs;
+    private long? GetEffectiveDurationUnsafe() => AuthoritativeDurationMs ?? _externalDurationMs;
 
     private void ResetUnsafe(long nowQpc)
     {
@@ -426,11 +456,16 @@ public sealed class HybridTimelineClock
             return;
         }
 
-        _trackKey = new TrackKey(string.Empty);
-        _reportedDurationMs = null;
-        _probedDurationMs = null;
-        _externalDurationMs = null;
+        ChangeTrackUnsafe(new TrackKey(string.Empty));
         _revision++;
         _anchor = new ClockAnchor(_revision, nowQpc, 0, 0, 0, 0, PlayState.Unknown, ClockQuality.Unknown);
+    }
+
+    private void ChangeTrackUnsafe(TrackKey key)
+    {
+        _trackKey = key;
+        _playbackInstanceId = null;
+        _playbackRate = 1;
+        _reportedDurationMs = _eventLogDurationMs = _probedDurationMs = _externalDurationMs = null;
     }
 }

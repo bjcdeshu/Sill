@@ -74,9 +74,9 @@ public sealed class PlayersAndFilteringPage : IStudioPage
             Media = s.Media with { EnableNetEaseUiaProbe = on }
         });
         probesCard.AddRow(SettingRow.Inline(
-            "启用网易云音乐 3.x 时间轴只读校准探针",
+            "启用网易云音乐 3.x 时间轴只读校准",
             _neteaseUiaToggle,
-            "针对原版 cloudmusic.exe 不上报 SMTC 进度的缺陷进行零侵入只读进度对齐"));
+            "零注入只读增量解析网易云本地事件日志与曲目库，精准对齐起播、暂停、单曲循环与进度拖动"));
 
         _allowBrowsersToggle = new StudioToggleSwitch(initialScene.Settings.Media.AllowBrowsers);
         _allowBrowsersToggle.UserToggled += on => _writer.Write(s => s with
@@ -487,9 +487,10 @@ public sealed class PlayersAndFilteringPage : IStudioPage
         }
     }
 
-    internal static string FormatClockQuality(ClockQuality quality) => quality switch
+    public static string FormatClockQuality(ClockQuality quality) => quality switch
     {
         ClockQuality.Reported => "SMTC 原生时间轴",
+        ClockQuality.EventLog => "网易云事件轴",
         ClockQuality.Probed => "UIA 探针校准",
         ClockQuality.StopwatchAnchored => "QPC 锚定时钟",
         ClockQuality.Bridge => "桥接时钟",
